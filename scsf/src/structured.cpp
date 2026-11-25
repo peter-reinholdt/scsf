@@ -275,8 +275,9 @@ public:
         std::copy(remap.begin(),remap.end(),indices.mutable_data());
         return pybind11::make_tuple(next,indices,stats);
     }
-    pybind11::tuple enpt2(const Array &energies,const Array &coefficients,double offset,double eps,double tolerance,
-                         bool block_screening) {
+private:
+    structured::ENPT2 solve_enpt2(const Array &energies,const Array &coefficients,double offset,double eps,
+                                 double tolerance,bool block_screening,const structured::pt2::PrefixSampling *sampling) {
         if(energies.ndim()!=1 || energies.size()==0 || coefficients.ndim()!=2 ||
            size_t(coefficients.shape(0))!=primary_.size() || coefficients.shape(1)!=energies.size() ||
            !std::isfinite(eps) || eps<0. || !std::isfinite(tolerance) || tolerance<0.)
@@ -299,7 +300,7 @@ public:
                 const size_t retained=checked_add(storage,bound_bytes());
                 result=structured::enpt2(primary_,workers_,one_.data(),integrals_,coefficients.data(),energies.data(),
                     energies.size(),offset,eps,tolerance,table,memory_left(memory_limit_,retained,"ENPT2 retained storage"),
-                    staging,block_screening);
+                    staging,block_screening,sampling);
                 const size_t peak=checked_add(retained,result.stats.at("workspace_bytes"));
                 record_peak(peak,"ENPT2 workspace");
                 result.stats["peak_tracked_memory_bytes"]=peak;
@@ -315,6 +316,12 @@ public:
                 run(nullptr);
             }
         }
+        return result;
+    }
+public:
+    pybind11::tuple enpt2(const Array &energies,const Array &coefficients,double offset,double eps,double tolerance,
+                         bool block_screening) {
+        const auto result=solve_enpt2(energies,coefficients,offset,eps,tolerance,block_screening,nullptr);
         Array corrections(energies.size()),minimum(energies.size());
         pybind11::array_t<size_t> positive(energies.size()),contributing(energies.size());
         for(size_t r=0;r<result.roots.size();++r) {
@@ -325,6 +332,36 @@ public:
             contributing.mutable_data()[r]=root.contributing;
         }
         return pybind11::make_tuple(corrections,minimum,positive,contributing,result.stats);
+    }
+    pybind11::tuple semistochastic_enpt2(const Array &energies,const Array &coefficients,double offset,
+            double eps_coarse,double eps,double tolerance,bool block_screening,size_t samples,int depth,std::uint64_t seed,
+            size_t comb_replicates) {
+        if(!std::isfinite(eps) || eps<0. || eps>eps_coarse || samples<2 ||
+           comb_replicates==1 || comb_replicates>samples ||
+           depth<0 || depth>std::min(primary_.k,structured::pt2::census_depth))
+            throw std::invalid_argument("invalid semistochastic ENPT2 cutoffs, sample count, comb replicas or prefix depth");
+        const structured::pt2::PrefixSampling request{eps,samples,depth,seed,comb_replicates};
+        const auto result=solve_enpt2(energies,coefficients,offset,eps_coarse,tolerance,block_screening,
+                                     eps<eps_coarse ? &request : nullptr);
+        const auto &fine=result.fine_roots.empty() ? result.roots : result.fine_roots;
+        const auto batches=pybind11::ssize_t(result.sampled_prefixes.size());
+        pybind11::array_t<size_t> prefixes(batches);
+        Array coarse(energies.size()),evaluated(energies.size()),minimum(energies.size()),
+              differences({batches,energies.size()});
+        std::copy(result.sampled_prefixes.begin(),result.sampled_prefixes.end(),prefixes.mutable_data());
+        std::copy(result.batch_differences.begin(),result.batch_differences.end(),differences.mutable_data());
+        for(size_t r=0;r<result.roots.size();++r) {
+            coarse.mutable_data()[r]=result.roots[r].energy.total();
+            evaluated.mutable_data()[r]=fine[r].energy.total();
+            minimum.mutable_data()[r]=fine[r].minimum;
+        }
+        if(comb_replicates) {
+            const auto replicas=pybind11::ssize_t(result.comb_estimates.size()/result.roots.size());
+            Array estimates({replicas,energies.size()});
+            std::copy(result.comb_estimates.begin(),result.comb_estimates.end(),estimates.mutable_data());
+            return pybind11::make_tuple(coarse,evaluated,minimum,prefixes,differences,result.stats,estimates);
+        }
+        return pybind11::make_tuple(coarse,evaluated,minimum,prefixes,differences,result.stats);
     }
     pybind11::tuple generator_probe(const Array &x,size_t link_bytes,size_t workspace_bytes,
                                   size_t coefficient_bytes) const {
@@ -539,6 +576,11 @@ void bind_structured(pybind11::module_ &m) {
         .def("select_hci",&StructuredHamiltonian::select_hci,pybind11::arg("weights"),
              pybind11::arg("eps"),pybind11::arg("complete"),pybind11::arg("stop_growth_fraction")=0.)
         .def("enpt2",&StructuredHamiltonian::enpt2)
+        .def("semistochastic_enpt2",&StructuredHamiltonian::semistochastic_enpt2,
+             pybind11::arg("energies"),pybind11::arg("coefficients"),pybind11::arg("offset"),
+             pybind11::arg("eps_coarse"),pybind11::arg("eps"),pybind11::arg("tolerance"),
+             pybind11::arg("block_screening"),pybind11::arg("samples"),pybind11::arg("depth"),
+             pybind11::arg("seed"),pybind11::arg("comb_replicates")=0)
         .def("rdm1",&StructuredHamiltonian::rdm1)
         .def("rdm2",&StructuredHamiltonian::rdm2)
         .def("transition_rdm1",&StructuredHamiltonian::transition_rdm1)

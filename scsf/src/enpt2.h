@@ -2,6 +2,7 @@
 #pragma once
 #include "selection.h"
 #include <queue>
+#include <random>
 #include <sstream>
 
 namespace scsf::structured {
@@ -290,6 +291,134 @@ struct Prefix {
 constexpr int census_depth=13;
 constexpr size_t large_census_sources=100000;
 
+struct PrefixSampling {
+    double fine_eps;
+    size_t draws;
+    int depth;
+    std::uint64_t seed;
+    size_t comb_replicates=0;
+};
+
+template<class Visit>
+void feasible_prefixes(const Primary &primary,int depth,Visit visit) {
+    auto traverse=[&](auto &&self,int level,size_t code,int electrons,int singles)->void {
+        const std::int64_t twice_sites=2LL*(primary.k-level);
+        if(electrons<0 || electrons>twice_sites ||
+           singles+std::min<std::int64_t>(electrons,twice_sites-electrons)<primary.s)return;
+        if(level==depth) {
+            visit(code);
+            return;
+        }
+        for(int digit=0;digit<3;++digit)
+            self(self,level+1,3*code+digit,electrons-digit,singles+(digit==1));
+    };
+    traverse(traverse,0,0,primary.n,0);
+}
+
+inline std::vector<size_t> sample_prefixes(size_t population,size_t draws,std::uint64_t seed) {
+    std::vector<size_t> sampled;
+    sampled.reserve(draws);
+    std::mt19937_64 rng(seed);
+    for(size_t i=0,left=draws;left;++i) {
+        const size_t remaining=population-i;
+        if(left==remaining || std::uniform_int_distribution<size_t>(0,remaining-1)(rng)<left) {
+            sampled.push_back(i);
+            --left;
+        }
+    }
+    return sampled;
+}
+
+struct CombHit {size_t prefix; double weight;};
+
+class PrefixComb {
+    std::vector<size_t> indices_;
+    std::vector<long double> cumulative_{0.L};
+
+public:
+    PrefixComb(const std::vector<double> &scores,const std::vector<size_t> &exact) {
+        indices_.reserve(scores.size()-exact.size());
+        for(size_t i=0,j=0;i<scores.size();++i) {
+            if(j<exact.size() && i==exact[j])++j;
+            else indices_.push_back(i);
+        }
+        double maximum=0.;
+        for(size_t i:indices_)maximum=std::max(maximum,scores[i]);
+        long double scale=0.L;
+        if(maximum)for(size_t i:indices_)scale+=scores[i]/maximum;
+        cumulative_.reserve(indices_.size()+1);
+        const long double uniform=1.L/indices_.size();
+        for(size_t i:indices_) {
+            const long double importance=maximum ? (scores[i]/maximum)/scale : uniform;
+            cumulative_.push_back(cumulative_.back()+0.5L*(uniform+importance));
+        }
+    }
+
+    void draw(size_t teeth,std::mt19937_64 &rng,std::vector<CombHit> &output) const {
+        const long double offset=(rng()>>11)*0x1.0p-53L;
+        auto upper=cumulative_.begin()+1;
+        for(size_t tooth=0;tooth<teeth;++tooth) {
+            const auto point=std::min((tooth+offset)*cumulative_.back()/teeth,
+                                     std::nextafter(cumulative_.back(),0.L));
+            upper=std::upper_bound(upper,cumulative_.end(),point);
+            const size_t i=upper-cumulative_.begin()-1;
+            const long double mass=cumulative_[i+1]-cumulative_[i];
+            output.push_back({indices_[i],double(cumulative_.back()/(teeth*mass))});
+        }
+    }
+};
+
+inline void keep_unique(std::vector<size_t> &prefixes) {
+    std::sort(prefixes.begin(),prefixes.end());
+    prefixes.erase(std::unique(prefixes.begin(),prefixes.end()),prefixes.end());
+}
+
+struct CombPlan {
+    size_t replicas=0,teeth=0,pilot=0;
+    std::vector<size_t> exact;
+    std::vector<CombHit> hits;
+
+    CombPlan()=default;
+    CombPlan(const std::vector<Root> &coarse,size_t roots,size_t draws,size_t replicates,std::uint64_t seed) {
+        const size_t population=coarse.size()/roots;
+        std::vector<double> scores(population);
+        for(size_t i=0;i<population;++i) {
+            for(size_t r=0;r<roots;++r) {
+                const double energy=coarse[i*roots+r].energy.total();
+                if(!std::isfinite(energy))throw std::runtime_error("nonfinite ENPT2 coarse prefix correction");
+                scores[i]=std::max(scores[i],std::abs(energy));
+            }
+        }
+        replicas=std::min(replicates,draws-draws/4);
+        teeth=(draws-draws/4)/replicas;
+        pilot=draws-replicas*teeth;
+        exact.reserve(pilot);
+        std::mt19937_64 rng(seed);
+        // Promote the leading coarse prefixes and the independently drawn
+        // pilot prefixes before drawing any production combs.
+        if(pilot) {
+            const size_t head=(pilot+1)/2;
+            std::vector<size_t> ranked(population);
+            std::iota(ranked.begin(),ranked.end(),0);
+            std::partial_sort(ranked.begin(),ranked.begin()+head,ranked.end(),[&](size_t i,size_t j) {
+                return scores[i]==scores[j] ? i<j : scores[i]>scores[j];
+            });
+            exact.assign(ranked.begin(),ranked.begin()+head);
+            keep_unique(exact);
+            if(pilot>head) {
+                std::vector<CombHit> pilot_hits;
+                pilot_hits.reserve(pilot-head);
+                PrefixComb(scores,exact).draw(pilot-head,rng,pilot_hits);
+                for(const auto &hit:pilot_hits)exact.push_back(hit.prefix);
+                keep_unique(exact);
+            }
+        }
+        hits.reserve(replicas*teeth);
+        const PrefixComb production(scores,exact);
+        for(size_t replica=0;replica<replicas;++replica)production.draw(teeth,rng,hits);
+    }
+};
+
 struct CensusSource { size_t id,weight; };
 
 struct CensusStratum {
@@ -333,11 +462,16 @@ inline std::vector<CensusSource> census_sources(const Context &ctx,size_t source
 }
 
 inline std::vector<Prefix> plan_prefixes(const Context &ctx,Workers &workers,size_t active,
-        int depth,size_t tasks,size_t capacity,size_t sources,int sampled_depth,size_t record_capacity) {
+        int depth,size_t tasks,size_t capacity,size_t sources,int sampled_depth,size_t record_capacity,
+        const std::vector<Prefix> *seeds=nullptr) {
     std::vector<Prefix> plan;
     plan.reserve(capacity);
+    const auto initial=[&] {
+        if(seeds)plan.insert(plan.end(),seeds->begin(),seeds->end());
+        else for(size_t i=0;i<tasks;++i)plan.push_back({i,depth});
+    };
     if(!sampled_depth) {
-        for(size_t i=0;i<tasks;++i)plan.push_back({i,depth});
+        initial();
         return plan;
     }
     const size_t k=ctx.primary.k;
@@ -395,7 +529,7 @@ inline std::vector<Prefix> plan_prefixes(const Context &ctx,Workers &workers,siz
         cumulative_records[i+1]=checked_add(cumulative_records[i],record_histogram[i].load(std::memory_order_relaxed));
     }
     if(!cumulative.back()) {
-        for(size_t i=0;i<tasks;++i)plan.push_back({i,depth});
+        initial();
         return plan;
     }
     auto begin=[&](const Prefix &p){return p.code*power[sampled_depth-p.depth];};
@@ -408,10 +542,18 @@ inline std::vector<Prefix> plan_prefixes(const Context &ctx,Workers &workers,siz
     // error. An overflowing leaf still splits against the exact arena size.
     const size_t record_target=large ? record_capacity-record_capacity/4 :
         size_t(0.75L*record_capacity*sample.size()/sources);
+    size_t work=cumulative.back();
+    if(seeds) {
+        work=0;
+        for(const auto &seed:*seeds) {
+            plan.push_back(prefix(seed.code,seed.depth));
+            work=checked_add(work,plan.back().cost);
+        }
+    } else plan.push_back(prefix(0,0));
     // Cost-only splits revisit sources. Use them when the connection volume
     // is large enough to fill at least one arena per worker.
-    const bool split_by_cost=large && cumulative_records.back()/record_capacity>=active;
-    const size_t work_target=split_by_cost ? cumulative.back()/(8*active) : no_row;
+    const bool split_by_cost=seeds || (large && cumulative_records.back()/record_capacity>=active);
+    const size_t work_target=split_by_cost ? work/(8*active) : no_row;
     auto split_priority=[&](const Prefix &p) -> std::pair<bool,size_t> {
         if(p.depth==sampled_depth)return {false,0};
         return {p.records>record_target,p.cost};
@@ -423,8 +565,7 @@ inline std::vector<Prefix> plan_prefixes(const Context &ctx,Workers &workers,siz
     std::vector<size_t> pending;
     pending.reserve(capacity);
     std::priority_queue<size_t,std::vector<size_t>,decltype(lower_priority)> heap(lower_priority,std::move(pending));
-    plan.push_back(prefix(0,0));
-    heap.push(0);
+    for(size_t i=0;i<plan.size();++i)heap.push(i);
     while(!heap.empty() && plan.size()+2<=capacity) {
         const size_t index=heap.top();
         const auto [over_capacity,work]=split_priority(plan[index]);
@@ -766,8 +907,9 @@ class Scratch {
         const auto &cfg=*group.cfg;
         const auto &spin=basis_.spin(group.block->open);
         if(!root_active_.empty()) {
-            const double upper=move.order ? ctx_.connection_bound(cfg,group.block->key,move) : 0.;
-            for(size_t r=0;r<ctx_.roots;++r)root_active_[r]=!move.order ||
+            const bool screened_pair=ctx_.eps && move.order;
+            const double upper=screened_pair ? ctx_.connection_bound(cfg,group.block->key,move) : 0.;
+            for(size_t r=0;r<ctx_.roots;++r)root_active_[r]=!screened_pair ||
                 !screened(upper,ctx_.root_weights[source*ctx_.roots+r],ctx_.eps,ctx_.primary.k);
         }
         const bool bound=!ctx_.block_screening && ctx_.eps>0. && move.order && (group.size()>1 || rows>1);
@@ -972,11 +1114,16 @@ public:
 struct ENPT2 {
     std::vector<pt2::Root> roots;
     Stats stats;
+    std::vector<pt2::Root> fine_roots;
+    std::vector<size_t> sampled_prefixes;
+    std::vector<double> batch_differences;
+    std::vector<double> comb_estimates;
 };
 
 inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,const SpatialERI &eri,
     const double *coefficients,const double *energies,size_t roots,double offset,double eps,double tolerance,
-    HCITransferBounds *bounds,size_t budget,size_t staging_bytes,bool block_screening) {
+    HCITransferBounds *bounds,size_t budget,size_t staging_bytes,bool block_screening,
+    const pt2::PrefixSampling *sampling=nullptr) {
     using namespace pt2;
     const auto started=Clock::now();
     const size_t k=primary.k,groups=primary.groups.size(),limbs=k ? (k-1)/64 : 0;
@@ -1057,7 +1204,23 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     const size_t stored_limbs=Link::inline_high(k) ? 0 : limbs;
     const size_t record_bytes=checked_add(sizeof(Link)+move_bytes,bytes_for(stored_limbs,sizeof(Occupation::Limb)));
     const size_t task_bytes=checked_add(sizeof(Counts)+sizeof(Prefix)+sizeof(size_t),bytes_for(roots,sizeof(Root)));
-    const size_t minimum_lane=checked_add(checked_add(lane_bytes,rank_bytes),checked_add(record_bytes,task_bytes));
+    size_t population=0,draws=0;
+    if(sampling) {
+        feasible_prefixes(primary,sampling->depth,[&](size_t){++population;});
+        draws=std::min(sampling->draws,population);
+        const size_t sample_bytes=checked_add(sizeof(Prefix)+3*sizeof(size_t),bytes_for(roots,2*sizeof(double)));
+        fixed=checked_add(fixed,bytes_for(checked_add(population,draws),task_bytes));
+        fixed=checked_add(fixed,bytes_for(draws,sample_bytes));
+        fixed=checked_add(fixed,checked_add(sizeof(std::mt19937_64),bytes_for(roots,2*sizeof(Root))));
+    }
+    const bool comb=sampling && sampling->comb_replicates && draws<population;
+    if(comb) {
+        fixed=checked_add(fixed,bytes_for(population,sizeof(double)+2*sizeof(size_t)+sizeof(long double)));
+        fixed=checked_add(fixed,bytes_for(draws,sizeof(CombHit)+sizeof(size_t)+bytes_for(roots,2*sizeof(double))));
+        fixed=checked_add(fixed,checked_add(sizeof(long double),bytes_for(roots,2*sizeof(Sum))));
+    }
+    const size_t lane_task= sampling ? 0 : task_bytes;
+    const size_t minimum_lane=checked_add(checked_add(lane_bytes,rank_bytes),checked_add(record_bytes,lane_task));
     const size_t desired=std::min(workers.count(),std::max(size_t(1),sources/16));
     size_t available=memory_left(budget,fixed,"ENPT2 shared workspace");
     memory_left(available,minimum_lane,"ENPT2 minimum worker workspace");
@@ -1101,9 +1264,11 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
         --sampled_depth;
         census_bytes=census_reservation(census_buckets/3);
     }
-    const bool adaptive=desired>=4 && sources>=256 && census_bytes<available/32
+    const bool census_ready=desired>=4 && sources>=256 && census_bytes<available/32
         && census_bytes<=available-minimum_lane;
-    if(adaptive) {
+    const bool adaptive=!sampling && census_ready;
+    const bool fine_adaptive=sampling && sampling->depth<sampled_depth && census_ready;
+    if(adaptive || fine_adaptive) {
         fixed=checked_add(fixed,census_bytes);
         available-=census_bytes;
     }
@@ -1165,11 +1330,11 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     }
     const size_t block_setup_ns=ns(block_started);
     const size_t minimum_reserved_lane=checked_add(lane_bytes,checked_add(rank_bytes,
-                                                 checked_add(record_bytes,task_bytes)));
+                                                 checked_add(record_bytes,lane_task)));
     const auto source_index_started=Clock::now();
     std::unique_ptr<PrefixSources> prefix_sources;
     size_t source_index_bytes=0;
-    if(adaptive && sources>=4096) {
+    if((adaptive || sampling) && sources>=4096) {
         const int index_depth=std::min(primary.k,8);
         const size_t reservation=PrefixSources::reservation(index_depth,sources);
         const size_t lanes=std::min(desired,available/minimum_reserved_lane);
@@ -1183,25 +1348,30 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     const size_t source_index_ns=ns(source_index_started);
     const size_t active=std::min(desired,available/minimum_reserved_lane);
     const size_t to_schedule=std::min(4*active,std::max(size_t(1),sources/16));
-    int depth=0;
-    size_t tasks=1;
+    int depth=sampling ? sampling->depth : 0;
+    size_t tasks=sampling ? population : 1;
     // Keep the initial prefix tasks and their reductions bounded. A lane
     // splits a heavy prefix depth-first without adding scheduler metadata.
-    while(tasks<to_schedule && size_t(depth)<k &&
-          bytes_for(3*tasks,task_bytes)<=available-active*(minimum_reserved_lane-task_bytes)) {
+    while(!sampling && tasks<to_schedule && size_t(depth)<k &&
+          bytes_for(3*tasks,task_bytes)<=available-active*(minimum_reserved_lane-lane_task)) {
         ++depth;
         tasks*=3;
     }
     size_t task_capacity=tasks;
     if(adaptive && sources>=4096) {
-        const size_t task_space=available-active*(minimum_reserved_lane-task_bytes);
+        const size_t task_space=available-active*(minimum_reserved_lane-lane_task);
         task_capacity=std::min((large_census ? 64 : 16)*tasks,task_space/task_bytes);
     }
-    const size_t partitions=bytes_for(task_capacity,task_bytes);
-    const size_t lane_goal=std::max(size_t(64)*1024*1024,minimum_reserved_lane-task_bytes);
+    size_t fine_capacity=draws;
+    if(fine_adaptive) {
+        const size_t extra_tasks=(available-active*minimum_reserved_lane)/task_bytes;
+        fine_capacity=draws+std::min(std::max(16*draws,16*active)-draws,extra_tasks);
+    }
+    const size_t partitions=checked_add(bytes_for(task_capacity,lane_task),bytes_for(fine_capacity-draws,task_bytes));
+    const size_t lane_goal=std::max(size_t(64)*1024*1024,minimum_reserved_lane-lane_task);
     const size_t lane_limit=std::min(lane_goal,(available-partitions)/active);
     const size_t cache_entry=path_bytes+sizeof(size_t);
-    size_t cached_paths=std::min(size_t(256),(lane_limit-(minimum_reserved_lane-task_bytes))/32/cache_entry);
+    size_t cached_paths=std::min(size_t(256),(lane_limit-(minimum_reserved_lane-lane_task))/32/cache_entry);
     if(cached_paths<16)cached_paths=0;
     const size_t cache_bytes=cached_paths*cache_entry;
     const size_t tile=std::min(std::max(size_t(16),block_rows),
@@ -1245,44 +1415,105 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
                       diagonal_factors,bank.get(),prefix_sources.get(),maximum_block_open,maximum_factor_input,
                       block_screening};
     const auto planning_started=Clock::now();
-    const auto plan=plan_prefixes(ctx,workers,active,depth,tasks,task_capacity,sources,
-                                  adaptive ? sampled_depth : 0,slots);
-    std::vector<size_t> dispatch(plan.size());
-    std::iota(dispatch.begin(),dispatch.end(),0);
-    std::sort(dispatch.begin(),dispatch.end(),[&](size_t a,size_t b) {
-        return plan[a].cost==plan[b].cost ? a<b : plan[a].cost>plan[b].cost;
-    });
-    const size_t planning_ns=ns(planning_started);
-    ENPT2 result{std::vector<Root>(roots),{}};
+    std::vector<Prefix> plan,fine_plan;
+    std::vector<size_t> sampled;
+    CombPlan comb_plan;
+    Context fine_ctx=ctx;
+    const auto plan_fine=[&] {
+        std::vector<Prefix> seeds;
+        seeds.reserve(sampled.size());
+        for(size_t batch:sampled)seeds.push_back(plan[batch]);
+        const size_t target_tasks=std::min(fine_capacity,std::max(sampled.size(),4*active));
+        fine_plan=plan_prefixes(fine_ctx,workers,active,depth,target_tasks,fine_capacity,sources,
+                                fine_adaptive && fine_capacity>sampled.size() ? sampled_depth : 0,slots,&seeds);
+    };
+    if(sampling) {
+        plan.reserve(population);
+        feasible_prefixes(primary,depth,[&](size_t code){plan.push_back({code,depth});});
+        fine_ctx.eps=sampling->fine_eps;
+        if(fine_ctx.eps==0.)fine_ctx.ordered.doubles=fine_ctx.ordered.singles=false;
+        if(!comb) {
+            sampled=sample_prefixes(population,draws,sampling->seed);
+            plan_fine();
+        }
+    } else plan=plan_prefixes(ctx,workers,active,depth,tasks,task_capacity,sources,
+                              adaptive ? sampled_depth : 0,slots);
+    const auto order_tasks=[](const auto &prefixes,bool sort_by_cost) {
+        std::vector<size_t> order(prefixes.size());
+        std::iota(order.begin(),order.end(),0);
+        if(sort_by_cost)std::sort(order.begin(),order.end(),[&](size_t a,size_t b) {
+            return prefixes[a].cost==prefixes[b].cost ? a<b : prefixes[a].cost>prefixes[b].cost;
+        });
+        return order;
+    };
+    const auto dispatch=order_tasks(plan,adaptive);
+    size_t planning_ns=ns(planning_started);
+    ENPT2 result;
+    result.roots.resize(roots);
     std::vector<Root> partial(plan.size()*roots);
+    std::vector<Root> fine_partial(fine_plan.size()*roots);
     std::vector<Counts> counts(plan.size());
-    // Use separate lanes to retain one work buffer per participating worker.
-    // The prefix number fixes the reduction order even with dynamic dispatch.
-    std::atomic<size_t> next{0};
-    workers.each_worker([&](size_t) {
-        Scratch scratchpad(ctx,slots,limbs,tile,cached_paths,block_rows,electrons,diagonal_terms);
-        std::vector<unsigned char> digits(k);
-        for(;;) {
-            const size_t item=next.fetch_add(1,std::memory_order_relaxed);
-            if(item>=plan.size())break;
-            const size_t task=dispatch[item];
-            const int initial=plan[task].depth;
-            size_t code=plan[task].code;
-            for(int p=initial;p>0;--p) {digits[p-1]=code%3;code/=3;}
-            int current=initial;
-            auto &stats=counts[task];
+    std::vector<Counts> fine_counts(fine_plan.size());
+    const auto run_tasks=[&](bool coarse,bool fine) {
+        const size_t fine_tasks=fine ? fine_plan.size() : 0;
+        const auto fine_dispatch=fine ? order_tasks(fine_plan,fine_adaptive) : std::vector<size_t>{};
+        // The prefix number fixes the reduction order even with dynamic dispatch.
+        std::atomic<size_t> next{0};
+        workers.each_worker([&](size_t) {
+            Context local=fine ? fine_ctx : ctx;
+            bool coarse_mode=!fine;
+            Scratch scratchpad(local,slots,limbs,tile,cached_paths,block_rows,electrons,diagonal_terms);
+            std::vector<unsigned char> digits(k);
+            const auto evaluate=[&](const Prefix &prefix,Root *roots_out,Counts &stats) {
+                const int initial=prefix.depth;
+                size_t code=prefix.code;
+                for(int p=initial;p>0;--p) {digits[p-1]=code%3;code/=3;}
+                int current=initial;
+                for(;;) {
+                    if(!scratchpad.process(digits.data(),current,roots_out,stats)) {
+                        ++stats.splits;
+                        digits[current++]=0;
+                        continue;
+                    }
+                    while(current>initial && digits[current-1]==2)--current;
+                    if(current==initial)break;
+                    ++digits[current-1];
+                }
+            };
             for(;;) {
-                if(!scratchpad.process(digits.data(),current,partial.data()+task*roots,stats)) {
-                    ++stats.splits;
-                    digits[current++]=0;
+                const size_t item=next.fetch_add(1,std::memory_order_relaxed);
+                if(item<fine_tasks) {
+                    const size_t task=fine_dispatch[item];
+                    evaluate(fine_plan[task],fine_partial.data()+task*roots,fine_counts[task]);
                     continue;
                 }
-                while(current>initial && digits[current-1]==2)--current;
-                if(current==initial)break;
-                ++digits[current-1];
+                const size_t coarse_item=item-fine_tasks;
+                if(!coarse || coarse_item>=plan.size())break;
+                if(!coarse_mode) {
+                    local.eps=eps;
+                    local.ordered=ordered;
+                    coarse_mode=true;
+                }
+                const size_t task=dispatch[coarse_item];
+                evaluate(plan[task],partial.data()+task*roots,counts[task]);
             }
-        }
-    },active);
+        },active);
+    };
+    if(comb) {
+        run_tasks(true,false);
+        const auto comb_started=Clock::now();
+        comb_plan=CombPlan(partial,roots,draws,sampling->comb_replicates,sampling->seed);
+        // Keep every draw for the estimator, but schedule each prefix once.
+        sampled.reserve(draws);
+        sampled.assign(comb_plan.exact.begin(),comb_plan.exact.end());
+        for(const auto &hit:comb_plan.hits)sampled.push_back(hit.prefix);
+        keep_unique(sampled);
+        plan_fine();
+        fine_partial.resize(fine_plan.size()*roots);
+        fine_counts.resize(fine_plan.size());
+        planning_ns+=ns(comb_started);
+        run_tasks(false,true);
+    } else run_tasks(true,sampling!=nullptr);
     Counts totals;
     size_t largest_task=0;
     for(size_t task=0;task<plan.size();++task) {
@@ -1292,7 +1523,72 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     }
     for(const auto &root:result.roots)
         if(!std::isfinite(root.energy.total()))throw std::runtime_error("nonfinite ENPT2 total correction");
-    result.stats={{"source_configurations",sources},{"active_workers",active},{"initial_tasks",plan.size()},
+    if(sampling) {
+        const size_t coarse_connections=totals.connections;
+        result.fine_roots.resize(roots);
+        result.sampled_prefixes.reserve(sampled.size());
+        result.batch_differences.resize(sampled.size()*roots);
+        std::vector<Root> fine_batch(roots);
+        size_t leaf=0;
+        const auto ancestor=[&](const Prefix &prefix) {
+            size_t code=prefix.code;
+            for(int d=prefix.depth;d>depth;--d)code/=3;
+            return code;
+        };
+        for(size_t batch=0;batch<sampled.size();++batch) {
+            const size_t task=sampled[batch];
+            const size_t code=plan[task].code;
+            result.sampled_prefixes.push_back(code);
+            std::fill(fine_batch.begin(),fine_batch.end(),Root{});
+            // Fine leaves are in prefix order. Sum each parent's children
+            // before using its paired difference as a statistical sample.
+            while(leaf<fine_plan.size() && ancestor(fine_plan[leaf])==code) {
+                const auto &fine=fine_counts[leaf];
+                totals.merge(fine);
+                largest_task=std::max(largest_task,fine.generate_ns+fine.sort_ns+fine.contract_ns);
+                for(size_t r=0;r<roots;++r)fine_batch[r].merge(fine_partial[leaf*roots+r]);
+                ++leaf;
+            }
+            for(size_t r=0;r<roots;++r) {
+                const auto &estimate=fine_batch[r];
+                result.fine_roots[r].merge(estimate);
+                const auto &old=partial[task*roots+r].energy;
+                const double difference=(estimate.energy.value-old.value)+(estimate.energy.error-old.error);
+                if(!std::isfinite(difference))throw std::runtime_error("nonfinite ENPT2 batch difference");
+                result.batch_differences[batch*roots+r]=difference;
+            }
+        }
+        for(const auto &root:result.fine_roots)
+            if(!std::isfinite(root.energy.total()))throw std::runtime_error("nonfinite ENPT2 sampled correction");
+        if(comb) {
+            const auto add=[&](std::vector<Sum> &sum,size_t prefix,double weight) {
+                const size_t batch=std::lower_bound(sampled.begin(),sampled.end(),prefix)-sampled.begin();
+                for(size_t r=0;r<roots;++r)sum[r].add(weight*result.batch_differences[batch*roots+r]);
+            };
+            std::vector<Sum> exact(roots),estimate(roots);
+            for(size_t prefix:comb_plan.exact)add(exact,prefix,1.);
+            result.comb_estimates.reserve(comb_plan.replicas*roots);
+            for(size_t replica=0;replica<comb_plan.replicas;++replica) {
+                estimate=exact;
+                for(size_t tooth=0;tooth<comb_plan.teeth;++tooth) {
+                    const auto &hit=comb_plan.hits[replica*comb_plan.teeth+tooth];
+                    add(estimate,hit.prefix,hit.weight);
+                }
+                for(const auto &sum:estimate)result.comb_estimates.push_back(sum.total());
+            }
+            result.stats["comb_replicates"]=comb_plan.replicas;
+            result.stats["comb_teeth"]=comb_plan.teeth;
+            result.stats["comb_pilot_requests"]=comb_plan.pilot;
+            result.stats["comb_deterministic_prefixes"]=comb_plan.exact.size();
+            result.stats["comb_cached_requests"]=draws-sampled.size();
+        }
+        result.stats["batch_population"]=population;
+        result.stats["sampled_batches"]=sampled.size();
+        result.stats["fine_tasks"]=fine_plan.size();
+        result.stats["coarse_connection_records"]=coarse_connections;
+        result.stats["sampled_connection_records"]=totals.connections-coarse_connections;
+    }
+    result.stats.insert({{"source_configurations",sources},{"active_workers",active},{"initial_tasks",plan.size()},
         {"batches",totals.leaves},{"batch_splits",totals.splits},{"streamed_targets",totals.singletons},
         {"transfer_visits",totals.visits},{"screened_transfers",totals.screened},
         {"prefix_source_checks",totals.prefix_source_checks},{"source_index_bytes",source_index_bytes},
@@ -1314,7 +1610,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
         {"largest_task_ns",largest_task},{"enpt2_ns",ns(started)},{"workspace_bytes",peak},
         {"minimum_workspace_bytes",minimum_workspace},{"records_per_worker",slots},
         {"rank_tile_rows",tile},{"target_paths_built",totals.target_paths},
-        {"source_path_hits",totals.path_hits},{"source_path_misses",totals.path_misses}};
+        {"source_path_hits",totals.path_hits},{"source_path_misses",totals.path_misses}});
     return result;
 }
 } // namespace scsf::structured

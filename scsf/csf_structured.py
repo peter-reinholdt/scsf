@@ -25,6 +25,29 @@ class ENPT2Result:
     stats: dict
 
 
+@dataclass(frozen=True)
+class SemistochasticENPT2Result:
+    """Fine-cutoff energy estimates and their sampling uncertainty in hartree."""
+
+    variational_energies: np.ndarray
+    corrections: np.ndarray
+    corrected_energies: np.ndarray
+    coarse_corrections: np.ndarray
+    standard_errors: np.ndarray
+    covariance: np.ndarray
+    evaluated_minimum_abs_denominators: np.ndarray
+    sampled_prefixes: np.ndarray
+    batch_differences: np.ndarray
+    batch_population: int
+    prefix_depth: int
+    seed: int
+    eps: float
+    eps_coarse: float
+    denominator_tol: float
+    stats: dict
+    comb_estimates: np.ndarray | None = None
+
+
 class csf_structured_op:
     """Exact electronic Hamiltonian products in an arbitrary selected CSF space.
 
@@ -199,7 +222,7 @@ class csf_structured_op:
     def native_matmat(self, x):
         return self._matmat(x, canonical=True)
 
-    def _enpt2(self, energies, coefficients, eps, denominator_tol, screening, *, canonical):
+    def _enpt2(self, energies, coefficients, eps, denominator_tol, screening, *, canonical, sampling=None):
         if np.iscomplexobj(coefficients) or np.iscomplexobj(energies):
             raise TypeError('ENPT2 requires real energies and coefficients')
         if screening not in ('strict', 'block'):
@@ -222,10 +245,40 @@ class csf_structured_op:
                 permuted = np.empty_like(coefficients)
                 permuted[rows] = coefficients
                 coefficients = permuted
-            corrections, minimum, positive, counts, stats = native.enpt2(
-                energies, coefficients, self.ecore, eps, denominator_tol, screening == 'block')
-        return ENPT2Result(energies.copy(), corrections, energies+corrections, minimum,
-                           positive, counts, eps, denominator_tol, dict(stats))
+            if sampling is None:
+                corrections, minimum, positive, counts, stats = native.enpt2(
+                    energies, coefficients, self.ecore, eps, denominator_tol, screening == 'block')
+            else:
+                eps_coarse, samples, depth, seed, comb_replicates = sampling
+                coarse, evaluated, minimum, prefixes, differences, stats, *comb = native.semistochastic_enpt2(
+                    energies, coefficients, self.ecore, eps_coarse, eps, denominator_tol,
+                    screening == 'block', samples, depth, seed, comb_replicates)
+        if sampling is None:
+            return ENPT2Result(energies.copy(), corrections, energies+corrections, minimum,
+                               positive, counts, eps, denominator_tol, dict(stats))
+        population, draws = int(stats.get('batch_population', 0)), len(prefixes)
+        estimates = comb[0] if comb else None
+        if estimates is not None and len(estimates):
+            mean = estimates.mean(axis=0)
+            centered = estimates-mean
+            corrections = coarse+mean
+            covariance = (centered.T @ centered)/(len(estimates)*(len(estimates)-1))
+        elif draws == population:
+            corrections = evaluated
+            covariance = np.zeros((energies.size, energies.size))
+        else:
+            mean = differences.mean(axis=0)
+            centered = differences-mean
+            corrections = coarse+population*mean
+            # Sample-mean covariance for uniform sampling without replacement,
+            # including the finite-population correction and total scaling.
+            covariance = (population*(population-draws)/(draws*(draws-1)))*(centered.T @ centered)
+        if not np.all(np.isfinite(corrections)) or not np.all(np.isfinite(covariance)):
+            raise ValueError('nonfinite semistochastic ENPT2 estimate')
+        return SemistochasticENPT2Result(
+            energies.copy(), corrections, energies+corrections, coarse, np.sqrt(covariance.diagonal()),
+            covariance, minimum, prefixes, differences, population, depth, seed, eps, eps_coarse,
+            denominator_tol, dict(stats), estimates)
 
     def enpt2(self, energies, coefficients, *, eps=0., denominator_tol=1e-10, screening='block'):
         """Compute deterministic ENPT2 from normalized Ritz vectors in public CSF order.
@@ -243,6 +296,50 @@ class csf_structured_op:
     def native_enpt2(self, energies, coefficients, *, eps=0., denominator_tol=1e-10, screening='block'):
         """Compute ENPT2 with coefficient rows in native occupation-block order."""
         return self._enpt2(energies, coefficients, eps, denominator_tol, screening, canonical=True)
+
+    def _semistochastic_enpt2(self, energies, coefficients, eps, eps_coarse, sample_batches,
+                            prefix_depth, seed, denominator_tol, screening, comb_replicates, *, canonical):
+        eps, eps_coarse = float(eps), float(eps_coarse)
+        if not (0 <= eps <= eps_coarse < np.inf):
+            raise ValueError('require finite ENPT2 cutoffs with 0 <= eps <= eps_coarse')
+        samples = _integer(sample_batches, 'sample_batches')
+        if not 2 <= samples <= _limit(None, 'sample_batches'):
+            raise ValueError('sample_batches must be at least two and fit the native index type')
+        orbitals = self._sector[0]
+        depth = min(6, orbitals) if prefix_depth is None else _integer(prefix_depth, 'prefix_depth')
+        if not 0 <= depth <= min(13, orbitals):
+            raise ValueError('prefix_depth must be between zero and min(13, nbasis)')
+        seed = _integer(seed, 'seed')
+        if not 0 <= seed < 2**64:
+            raise ValueError('seed must fit an unsigned 64-bit integer')
+        replicas = 0 if comb_replicates is None else _integer(comb_replicates, 'comb_replicates')
+        if comb_replicates is not None and not 2 <= replicas <= samples:
+            raise ValueError('comb_replicates must be between two and sample_batches')
+        return self._enpt2(energies, coefficients, eps, denominator_tol, screening,
+                           canonical=canonical, sampling=(eps_coarse, samples, depth, seed, replicas))
+
+    def semistochastic_enpt2(self, energies, coefficients, *, eps, eps_coarse, sample_batches=64,
+                           prefix_depth=None, seed=0, denominator_tol=1e-10, screening='block', comb_replicates=None):
+        """Estimate fine-cutoff ENPT2 using coefficients in public CSF order.
+
+        Sample occupation prefixes without replacement and add the estimated
+        fine-minus-coarse total to the exact coarse correction. The same
+        prefixes are used for all roots. A complete sample or equal cutoffs
+        give the deterministic result with zero sampling uncertainty.
+        Set comb_replicates to use independent weighted combs with exact
+        pilot prefixes. sample_batches then budgets requests before caching.
+        """
+        return self._semistochastic_enpt2(energies, coefficients, eps, eps_coarse, sample_batches,
+                                         prefix_depth, seed, denominator_tol, screening, comb_replicates,
+                                         canonical=False)
+
+    def native_semistochastic_enpt2(self, energies, coefficients, *, eps, eps_coarse, sample_batches=64,
+                                  prefix_depth=None, seed=0, denominator_tol=1e-10, screening='block',
+                                  comb_replicates=None):
+        """Estimate ENPT2 with coefficient rows in native occupation-block order."""
+        return self._semistochastic_enpt2(energies, coefficients, eps, eps_coarse, sample_batches,
+                                         prefix_depth, seed, denominator_tol, screening, comb_replicates,
+                                         canonical=True)
 
     def select_hci(self, weights, eps, *, selection_unit='csf', stop_growth_fraction=0.):
         """Grow with strict HCI using absolute native-row weights.

@@ -93,6 +93,14 @@ for every root. `--enpt2-denominator-tol` controls the absolute denominator
 at or below which a nonzero external coupling raises an error. Its default
 is `1e-10` hartree.
 
+Add a coarse cutoff to enable semistochastic ENPT2. For example, use
+`--enpt2 --enpt2-eps 1e-7 --enpt2-eps-coarse 1e-4 --enpt2-sample-batches 64 --enpt2-seed 11`.
+The driver computes the coarse correction exactly and estimates the
+fine-minus-coarse correction from a uniform sample of external occupation
+prefixes. It reports the sampling standard error for every root. Use
+`--enpt2-prefix-depth` to adjust the partition. The default fixes up to six
+sites, and a deeper partition gives more, smaller batches.
+
 ## Python API
 
 ```python
@@ -124,6 +132,29 @@ screens occupation pairs and sums all signed contributions within each
 admitted pair. Use `screening='strict'` for per-CSF screening. Compare cutoff sweeps when choosing an `eps` for block
 screening. ENPT2 uses the same `max_mem` budget as the operator and works
 within the supplied active orbital space.
+
+Use `op.semistochastic_enpt2(energies, coefficients, eps=..., eps_coarse=...)`
+with submitted CSF rows or `op.native_semistochastic_enpt2(...)` with native
+rows. `eps` is the fine cutoff and must be at most `eps_coarse`. Both methods
+also accept `sample_batches`, `prefix_depth`, `seed`, `denominator_tol` and
+`screening`. The default draws up to 64 distinct prefixes using seed zero. Equal
+cutoffs or a sample covering the whole population give an exact result with
+zero sampling uncertainty.
+
+Set `comb_replicates=8` (CLI `--enpt2-comb-replicates 8`) to try hybrid comb
+sampling. `sample_batches` budgets requests across an exact pilot and the
+independent production combs. Repeated requests reuse the same fine prefix
+correction. `comb_estimates` holds one estimate of the full fine-minus-coarse
+correction per production comb. The reported standard errors use variation
+across these independent combs.
+
+`SemistochasticENPT2Result` contains the estimated corrections, the exact
+coarse corrections, the per-root `standard_errors` in hartree and the
+cross-root `covariance` in hartree squared. `batch_differences` contains the
+paired differences in the order of `sampled_prefixes`. The fine-cutoff
+denominator diagnostic covers the evaluated prefixes. The standard errors
+quantify prefix sampling at the specified cutoffs. Use a separate cutoff
+sweep to assess screening error.
 
 Use `op.native_rdm1(c)` and `op.native_rdm2(c)` for spin-summed density
 matrices. For transition densities, use `op.native_transition_rdm1(bra, ket)`
