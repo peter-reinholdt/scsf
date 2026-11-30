@@ -1,3 +1,4 @@
+#include <set>
 /* SCSF; GPL-3.0-or-later. Deterministic CSF Epstein–Nesbet PT2. */
 #pragma once
 #include "selection.h"
@@ -31,12 +32,10 @@ struct Transfer {
 };
 
 struct Link {
-    Occupation::Limb low;
     size_t source;
-    // Store either the short second limb or the index into the side arrays.
-    std::uint32_t high,move;
-
-    static bool inline_high(size_t orbitals) {return orbitals>64 && orbitals<=80;}
+    // Fingerprints only organize records; every candidate equality is checked
+    // against its reconstructed occupation before amplitudes are combined.
+    std::uint32_t fingerprint,move;
 };
 
 struct Sum {
@@ -67,6 +66,7 @@ struct Counts {
     size_t generate_ns=0,sort_ns=0,contract_ns=0,diagonal_prepare_ns=0,diagonal_apply_ns=0;
     size_t path_hits=0,path_misses=0,target_paths=0,block_contractions=0;
     size_t prefix_source_checks=0;
+    size_t hash_collisions=0;
 
     void merge(const Counts &other) {
         leaves+=other.leaves;
@@ -90,6 +90,7 @@ struct Counts {
         target_paths+=other.target_paths;
         block_contractions+=other.block_contractions;
         prefix_source_checks+=other.prefix_source_checks;
+        hash_collisions+=other.hash_collisions;
     }
 };
 
@@ -270,6 +271,7 @@ struct Context {
     const PrefixSources *prefix_sources;
     int maximum_block_open,maximum_factor_input;
     bool block_screening;
+    const std::vector<double> *occupation_fields=nullptr;
 
     double connection_bound(const Config &source,const Occupation &key,const Transfer &move) const {
         const auto *bounds=ordered.bounds;
@@ -291,14 +293,6 @@ struct Prefix {
 constexpr int census_depth=13;
 constexpr size_t large_census_sources=100000;
 
-struct PrefixSampling {
-    double fine_eps;
-    size_t draws;
-    int depth;
-    std::uint64_t seed;
-    size_t comb_replicates=0;
-};
-
 template<class Visit>
 void feasible_prefixes(const Primary &primary,int depth,Visit visit) {
     auto traverse=[&](auto &&self,int level,size_t code,int electrons,int singles)->void {
@@ -314,110 +308,6 @@ void feasible_prefixes(const Primary &primary,int depth,Visit visit) {
     };
     traverse(traverse,0,0,primary.n,0);
 }
-
-inline std::vector<size_t> sample_prefixes(size_t population,size_t draws,std::uint64_t seed) {
-    std::vector<size_t> sampled;
-    sampled.reserve(draws);
-    std::mt19937_64 rng(seed);
-    for(size_t i=0,left=draws;left;++i) {
-        const size_t remaining=population-i;
-        if(left==remaining || std::uniform_int_distribution<size_t>(0,remaining-1)(rng)<left) {
-            sampled.push_back(i);
-            --left;
-        }
-    }
-    return sampled;
-}
-
-struct CombHit {size_t prefix; double weight;};
-
-class PrefixComb {
-    std::vector<size_t> indices_;
-    std::vector<long double> cumulative_{0.L};
-
-public:
-    PrefixComb(const std::vector<double> &scores,const std::vector<size_t> &exact) {
-        indices_.reserve(scores.size()-exact.size());
-        for(size_t i=0,j=0;i<scores.size();++i) {
-            if(j<exact.size() && i==exact[j])++j;
-            else indices_.push_back(i);
-        }
-        double maximum=0.;
-        for(size_t i:indices_)maximum=std::max(maximum,scores[i]);
-        long double scale=0.L;
-        if(maximum)for(size_t i:indices_)scale+=scores[i]/maximum;
-        cumulative_.reserve(indices_.size()+1);
-        const long double uniform=1.L/indices_.size();
-        for(size_t i:indices_) {
-            const long double importance=maximum ? (scores[i]/maximum)/scale : uniform;
-            cumulative_.push_back(cumulative_.back()+0.5L*(uniform+importance));
-        }
-    }
-
-    void draw(size_t teeth,std::mt19937_64 &rng,std::vector<CombHit> &output) const {
-        const long double offset=(rng()>>11)*0x1.0p-53L;
-        auto upper=cumulative_.begin()+1;
-        for(size_t tooth=0;tooth<teeth;++tooth) {
-            const auto point=std::min((tooth+offset)*cumulative_.back()/teeth,
-                                     std::nextafter(cumulative_.back(),0.L));
-            upper=std::upper_bound(upper,cumulative_.end(),point);
-            const size_t i=upper-cumulative_.begin()-1;
-            const long double mass=cumulative_[i+1]-cumulative_[i];
-            output.push_back({indices_[i],double(cumulative_.back()/(teeth*mass))});
-        }
-    }
-};
-
-inline void keep_unique(std::vector<size_t> &prefixes) {
-    std::sort(prefixes.begin(),prefixes.end());
-    prefixes.erase(std::unique(prefixes.begin(),prefixes.end()),prefixes.end());
-}
-
-struct CombPlan {
-    size_t replicas=0,teeth=0,pilot=0;
-    std::vector<size_t> exact;
-    std::vector<CombHit> hits;
-
-    CombPlan()=default;
-    CombPlan(const std::vector<Root> &coarse,size_t roots,size_t draws,size_t replicates,std::uint64_t seed) {
-        const size_t population=coarse.size()/roots;
-        std::vector<double> scores(population);
-        for(size_t i=0;i<population;++i) {
-            for(size_t r=0;r<roots;++r) {
-                const double energy=coarse[i*roots+r].energy.total();
-                if(!std::isfinite(energy))throw std::runtime_error("nonfinite ENPT2 coarse prefix correction");
-                scores[i]=std::max(scores[i],std::abs(energy));
-            }
-        }
-        replicas=std::min(replicates,draws-draws/4);
-        teeth=(draws-draws/4)/replicas;
-        pilot=draws-replicas*teeth;
-        exact.reserve(pilot);
-        std::mt19937_64 rng(seed);
-        // Promote the leading coarse prefixes and the independently drawn
-        // pilot prefixes before drawing any production combs.
-        if(pilot) {
-            const size_t head=(pilot+1)/2;
-            std::vector<size_t> ranked(population);
-            std::iota(ranked.begin(),ranked.end(),0);
-            std::partial_sort(ranked.begin(),ranked.begin()+head,ranked.end(),[&](size_t i,size_t j) {
-                return scores[i]==scores[j] ? i<j : scores[i]>scores[j];
-            });
-            exact.assign(ranked.begin(),ranked.begin()+head);
-            keep_unique(exact);
-            if(pilot>head) {
-                std::vector<CombHit> pilot_hits;
-                pilot_hits.reserve(pilot-head);
-                PrefixComb(scores,exact).draw(pilot-head,rng,pilot_hits);
-                for(const auto &hit:pilot_hits)exact.push_back(hit.prefix);
-                keep_unique(exact);
-            }
-        }
-        hits.reserve(replicas*teeth);
-        const PrefixComb production(scores,exact);
-        for(size_t replica=0;replica<replicas;++replica)production.draw(teeth,rng,hits);
-    }
-};
 
 struct CensusSource { size_t id,weight; };
 
@@ -588,6 +478,7 @@ inline std::vector<Prefix> plan_prefixes(const Context &ctx,Workers &workers,siz
 
 struct LeafFull {};
 constexpr size_t radix_bins=256;
+constexpr size_t radix_levels=8;
 
 template<class Visit>
 void for_occupied(const Occupation &key,Visit visit) {
@@ -608,13 +499,16 @@ class Scratch {
     };
     const Context &ctx_;
     const Basis &basis_;
-    const size_t capacity_,limbs_,tile_,stored_limbs_;
+    const size_t capacity_,limbs_,tile_;
     std::unique_ptr<Link[]> links_;
-    std::unique_ptr<Occupation::Limb[]> high_;
-    const bool packed_moves_,inline_high_;
+    const bool packed_moves_;
     std::unique_ptr<Transfer[]> wide_moves_;
+    // A bounded in-place MSD radix stack. Including it in Scratch accounts for
+    // its memory in every worker reservation; no second connection arena.
+    std::array<std::array<size_t,radix_bins+1>,radix_levels> radix_offsets_;
+    std::array<std::array<size_t,radix_bins>,radix_levels> radix_next_;
     size_t size_=0;
-    Occupation key_,candidate_;
+    Occupation key_,candidate_,comparison_;
     Config target_;
     int target_open_=0;
     std::vector<signed char> fixed_;
@@ -627,80 +521,88 @@ class Scratch {
     std::vector<double> exchange_weights_;
     const double *exchange_factors_=nullptr;
     double occupation_energy_=0.;
+    size_t diagonal_source_=no_row;
+    Transfer diagonal_transfer_;
     Connection connection_,diagonal_;
     bool diagonal_ready_=false,same_occupation_ready_=false;
     bool paths_ready_=false,amplitudes_ready_=false;
     std::vector<double> gathered_,intermediate_;
     std::vector<unsigned char> root_active_;
 
-    const Occupation::Limb *high(const Link &link) const {
-        return high_.get()+link.high*stored_limbs_;
+    static std::uint32_t fingerprint(const Occupation &key) {
+        std::uint64_t value=0x9e3779b97f4a7c15ULL;
+        const auto add=[&](std::uint64_t word){value=(value^word)*0x9e3779b97f4a7c15ULL;};
+        add(key.first[0]);add(key.first[1]);
+        for(const auto &limb:key.high){add(limb[0]);add(limb[1]);}
+        value^=value>>30;value*=0xbf58476d1ce4e5b9ULL;
+        value^=value>>27;value*=0x94d049bb133111ebULL;value^=value>>31;
+        return std::uint32_t(value)^std::uint32_t(value>>32);
     }
-    bool same_target(const Link &a,const Link &b) const {
-        if(a.low!=b.low)return false;
-        if(inline_high_)return a.high==b.high;
-        return !stored_limbs_ || std::equal(high(a),high(a)+stored_limbs_,high(b));
+    Transfer move(const Link &link) const {
+        return packed_moves_ ? Transfer::unpack(link.move) : wide_moves_[link.move];
+    }
+    void restore_key(const Link &link,Occupation &key) const {
+        const auto &source=ctx_.primary.groups[link.source].block->key;
+        key.first=source.first;
+        std::copy(source.high.begin(),source.high.end(),key.high.begin());
+        const auto transfer=move(link);
+        key.transfer(transfer.holes,transfer.particles,transfer.order);
     }
     void sort_links() {
         const auto less=[&](const Link &a,const Link &b) {
-            if(a.low!=b.low)return a.low<b.low;
-            if(inline_high_ && a.high!=b.high)return a.high<b.high;
-            for(size_t l=0;l<stored_limbs_;++l)
-                if(high(a)[l]!=high(b)[l])return high(a)[l]<high(b)[l];
-            return a.source<b.source;
+            return a.fingerprint!=b.fingerprint ? a.fingerprint<b.fingerprint : a.source<b.source;
         };
-        if(size_>=16384) {
-            // Partition by the leading varying byte of the first key limb.
-            // Sorting complete keys inside each bin keeps all parents for a
-            // target together and preserves source order within that target.
-            std::uint64_t variation=0;
-            const auto first=links_[0].low[0];
-            for(size_t i=1;i<size_;++i)variation|=links_[i].low[0]^first;
-            if(variation) {
-                const int shift=std::max(0,56-__builtin_clzll(variation));
-                const auto bucket=[&](const Link &link){return (link.low[0]>>shift)&255;};
-                std::array<size_t,radix_bins+1> offsets{};
-                for(size_t i=0;i<size_;++i)++offsets[bucket(links_[i])+1];
-                if(*std::max_element(offsets.begin(),offsets.end())<=size_-size_/8) {
-                    std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
-                    std::array<size_t,radix_bins> next;
-                    std::copy_n(offsets.begin(),radix_bins,next.begin());
-                    for(size_t b=0;b<radix_bins;++b) {
-                        while(next[b]<offsets[b+1]) {
-                            const size_t dest=bucket(links_[next[b]]);
-                            if(dest==b)++next[b];
-                            else std::swap(links_[next[b]],links_[next[dest]++]);
-                        }
-                        std::sort(links_.get()+offsets[b],links_.get()+offsets[b+1],less);
-                    }
-                    return;
-                }
+        const size_t key_words=1;
+        const auto word=[&](const Link &link,size_t at)->std::uint64_t {
+            return at==0 ? link.fingerprint : link.source;
+        };
+        const auto sort=[&](auto &&self,Link *first,size_t count,size_t level,size_t at)->void {
+            if(count<256 || level==radix_levels) {
+                std::sort(first,first+count,less);return;
             }
-        }
-        std::sort(links_.get(),links_.get()+size_,less);
+            // Skip constant key words and partition the highest varying byte.
+            // Source is the final word, preserving the numerical reduction order.
+            std::uint64_t variation=0;
+            for(;at<=key_words;++at) {
+                const auto initial=word(*first,at);
+                for(size_t i=1;i<count;++i)variation|=word(first[i],at)^initial;
+                if(variation)break;
+            }
+            if(!variation)return;
+            const int shift=std::max(0,56-__builtin_clzll(variation));
+            const auto bucket=[&](const Link &link){return (word(link,at)>>shift)&255;};
+            auto &offsets=radix_offsets_[level];offsets.fill(0);
+            for(size_t i=0;i<count;++i)++offsets[bucket(first[i])+1];
+            std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
+            auto &next=radix_next_[level];
+            std::copy_n(offsets.begin(),radix_bins,next.begin());
+            for(size_t b=0;b<radix_bins;++b) {
+                while(next[b]<offsets[b+1]) {
+                    const size_t dest=bucket(first[next[b]]);
+                    if(dest==b)++next[b];
+                    else std::swap(first[next[b]],first[next[dest]++]);
+                }
+                const size_t n=offsets[b+1]-offsets[b];
+                if(n>1)self(self,first+offsets[b],n,level+1,at);
+            }
+        };
+        sort(sort,links_.get(),size_,0,0);
     }
     void append(size_t source,const Transfer &move) {
         if(size_==capacity_)throw LeafFull{};
         if(!links_) {
             links_.reset(new Link[capacity_]);
-            if(stored_limbs_)high_.reset(new Occupation::Limb[capacity_*stored_limbs_]);
             if(!packed_moves_)wide_moves_.reset(new Transfer[capacity_]);
         }
-        std::uint32_t tail=size_;
-        if(inline_high_) {
-            // The two 16-bit fields follow the lexicographic limb order.
-            const auto &limb=candidate_.high[0];
-            tail=(std::uint32_t(limb[0])<<16)|std::uint32_t(limb[1]);
-        }
-        links_[size_]={candidate_.first,source,tail,packed_moves_ ? move.pack() : 0};
+        links_[size_]={source,fingerprint(candidate_),packed_moves_ ? move.pack() : std::uint32_t(size_)};
         if(!packed_moves_)wide_moves_[size_]=move;
-        if(stored_limbs_)std::copy_n(candidate_.high.data(),stored_limbs_,high_.get()+size_*stored_limbs_);
         ++size_;
     }
     void set_target() {
         std::fill(target_.begin(),target_.end(),0);
         for_occupied(key_,[&](int p,int n) {target_[p]=n;});
         diagonal_ready_=same_occupation_ready_=false;
+        diagonal_source_=no_row;
     }
     void make_path(const SpinRanks &spin,const Config &cfg,size_t rank,Path &path) const {
         spin.label(cfg,rank,path.label);
@@ -743,12 +645,31 @@ class Scratch {
             const auto *matrix=ctx_.occupation_terms.data();
             const auto *linear=matrix+k*k;
             occupation_energy_=0.;
+            const bool cached=ctx_.occupation_fields && diagonal_source_!=no_row;
+            if(cached) {
+                const auto *field=ctx_.occupation_fields->data()+diagonal_source_*(k+1);
+                occupation_energy_=field[k];
+                std::array<int,4> changed{},sign{};
+                const int order=diagonal_transfer_.order;
+                for(int i=0;i<order;++i) {
+                    changed[i]=diagonal_transfer_.holes[i];sign[i]=-1;
+                    changed[order+i]=diagonal_transfer_.particles[i];sign[order+i]=1;
+                }
+                // E(n+d)=E(n)+d.f(n)+d.M.d/2, including repeated holes/particles.
+                for(int i=0;i<2*order;++i) {
+                    const int p=changed[i];const auto *row=matrix+size_t(p)*k;
+                    occupation_energy_+=sign[i]*field[p]+0.5*row[p];
+                    for(int j=0;j<i;++j)occupation_energy_+=sign[i]*sign[j]*row[changed[j]];
+                }
+            }
             for_occupied(key_,[&](int p,int n) {
-                const auto *row=matrix+size_t(p)*k;
-                double field=linear[p]+0.5*n*row[p];
-                for(int q:occupied_)field+=row[q]*target_[q];
-                occupation_energy_+=n*field;
-                occupied_.push_back(p);
+                if(!cached) {
+                    const auto *row=matrix+size_t(p)*k;
+                    double field=linear[p]+0.5*n*row[p];
+                    for(int q:occupied_)field+=row[q]*target_[q];
+                    occupation_energy_+=n*field;
+                    occupied_.push_back(p);
+                }
                 if(n==1)open_shells_.push_back(p);
             });
             const auto *exchange=ctx_.coulomb_exchange.data()+k*k;
@@ -903,6 +824,7 @@ class Scratch {
         return true;
     }
     void contract(size_t source,const Transfer &move,size_t rows,const SpinRanks &target_spin,Counts &stats) {
+        if(diagonal_source_==no_row) {diagonal_source_=source;diagonal_transfer_=move;}
         const auto &group=ctx_.primary.groups[source];
         const auto &cfg=*group.cfg;
         const auto &spin=basis_.spin(group.block->open);
@@ -941,22 +863,26 @@ class Scratch {
             }
         }
     }
-    void sum(size_t rows,const SpinRanks &spin,Root *roots,Counts &stats) {
+    template<bool Single>
+    void sum_impl(size_t rows,const SpinRanks &spin,Root *roots,Counts &stats) {
         const auto started=Clock::now();
         const size_t preparation_at_start=stats.diagonal_prepare_ns;
+        const size_t root_count=Single ? 1 : ctx_.roots;
+        const double energy=Single ? ctx_.energies[0] : 0.;
         for(size_t row=0;row<rows;++row) {
-            const auto *t=amplitudes_.data()+row*ctx_.roots;
-            if(std::all_of(t,t+ctx_.roots,[](double value){return value==0.;}))continue;
+            const auto *t=amplitudes_.data()+row*root_count;
+            if constexpr(Single) {if(t[0]==0.)continue;}
+            else if(std::all_of(t,t+root_count,[](double value){return value==0.;}))continue;
             const auto &path=paths_[row];
             const double h=diagonal(row,rows,spin,stats);
             ++stats.diagonals;
-            for(size_t r=0;r<ctx_.roots;++r) {
+            for(size_t r=0;r<root_count;++r) {
                 if(t[r]==0.)continue;
-                double d=ctx_.energies[r]-h;
+                double d=(Single ? energy : ctx_.energies[r])-h;
                 // The specialized sum rearranges floating-point terms. Use
                 // the reference expression at the denominator guard itself.
                 if(std::abs(d)<=ctx_.diagonal_guard && (exchange_factors_ || target_open_<2))
-                    d=ctx_.energies[r]-reference_diagonal(row,rows,spin,stats);
+                    d=(Single ? energy : ctx_.energies[r])-reference_diagonal(row,rows,spin,stats);
                 if(!std::isfinite(t[r]) || !std::isfinite(d))
                     throw std::runtime_error("nonfinite ENPT2 amplitude or denominator");
                 if(std::abs(d)<=ctx_.tolerance) {
@@ -977,6 +903,10 @@ class Scratch {
             }
         }
         stats.diagonal_apply_ns+=ns(started)-(stats.diagonal_prepare_ns-preparation_at_start);
+    }
+    void sum(size_t rows,const SpinRanks &spin,Root *roots,Counts &stats) {
+        if(ctx_.roots==1)sum_impl<true>(rows,spin,roots,stats);
+        else sum_impl<false>(rows,spin,roots,stats);
     }
     template<class Parents>
     void evaluate(Root *roots,Counts &stats,Parents parents) {
@@ -1030,13 +960,13 @@ public:
     Scratch(const Context &ctx,size_t capacity,size_t limbs,size_t tile,size_t cached_paths,size_t block_rows,
             size_t occupied_sites,size_t exchange_terms)
         :ctx_(ctx),basis_(*ctx.primary.native),capacity_(capacity),limbs_(limbs),tile_(tile),
-         stored_limbs_(Link::inline_high(ctx.primary.k) ? 0 : limbs),
-         packed_moves_(ctx.primary.k<=Transfer::packed_orbitals),inline_high_(Link::inline_high(ctx.primary.k)),
+         packed_moves_(ctx.primary.k<=Transfer::packed_orbitals),
          target_(ctx.primary.k),fixed_(ctx.primary.k),target_ranks_(tile),paths_(tile),source_paths_(cached_paths),
          amplitudes_(tile*ctx.roots),gathered_(block_rows*ctx.roots),intermediate_(block_rows*ctx.roots),
          root_active_(ctx.root_weights.empty() ? 0 : ctx.roots) {
         key_.high.resize(limbs);
         candidate_.high.resize(limbs);
+        comparison_.high.resize(limbs);
         occupied_.reserve(occupied_sites);
         open_shells_.reserve(occupied_sites);
         exchange_weights_.reserve(exchange_terms);
@@ -1089,44 +1019,62 @@ public:
         stats.sort_ns+=ns(started);
         started=Clock::now();
         for(size_t begin=0;begin<size_;) {
-            size_t end=begin+1;
-            while(end<size_ && same_target(links_[begin],links_[end]))++end;
-            key_.first=links_[begin].low;
-            if(inline_high_) {
-                const auto tail=links_[begin].high;
-                key_.high[0]={tail>>16,tail&0xffffu};
-            } else if(stored_limbs_)std::copy_n(high(links_[begin]),stored_limbs_,key_.high.data());
-            evaluate(roots,stats,[&](auto visit) {
-                for(size_t i=begin;i<end;++i) {
-                    const auto &link=links_[i];
-                    visit(link.source,packed_moves_ ? Transfer::unpack(link.move) : wide_moves_[link.high]);
+            size_t hash_end=begin+1;
+            while(hash_end<size_ && links_[begin].fingerprint==links_[hash_end].fingerprint)++hash_end;
+            restore_key(links_[begin],key_);
+            bool collision=false;
+            for(size_t i=begin+1;i<hash_end;++i) {
+                restore_key(links_[i],comparison_);
+                if(!(key_==comparison_)){collision=true;break;}
+            }
+            if(collision) {
+                ++stats.hash_collisions;
+                // Never trust a finite fingerprint to define a physical CSF.
+                std::sort(links_.get()+begin,links_.get()+hash_end,[&](const Link &a,const Link &b) {
+                    restore_key(a,candidate_);restore_key(b,comparison_);
+                    if(candidate_.first!=comparison_.first)return candidate_.first<comparison_.first;
+                    if(candidate_.high!=comparison_.high)return candidate_.high<comparison_.high;
+                    return a.source<b.source;
+                });
+            }
+            while(begin<hash_end) {
+                restore_key(links_[begin],key_);
+                size_t end=hash_end;
+                if(collision)for(end=begin+1;end<hash_end;++end) {
+                    restore_key(links_[end],comparison_);
+                    if(!(key_==comparison_))break;
                 }
-            });
-            begin=end;
+                evaluate(roots,stats,[&](auto visit) {
+                    for(size_t i=begin;i<end;++i)visit(links_[i].source,move(links_[i]));
+                });
+                begin=end;
+            }
         }
         stats.contract_ns+=ns(started);
         return true;
     }
 };
 
+#include "enpt2_context.h"
+#include "enpt2_prefixes.h"
+
 } // namespace pt2
 
 struct ENPT2 {
     std::vector<pt2::Root> roots;
     Stats stats;
-    std::vector<pt2::Root> fine_roots;
-    std::vector<size_t> sampled_prefixes;
-    std::vector<double> batch_differences;
-    std::vector<double> comb_estimates;
 };
 
 inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,const SpatialERI &eri,
     const double *coefficients,const double *energies,size_t roots,double offset,double eps,double tolerance,
     HCITransferBounds *bounds,size_t budget,size_t staging_bytes,bool block_screening,
-    const pt2::PrefixSampling *sampling=nullptr) {
+    std::shared_ptr<pt2::PrefixContext> *prepare=nullptr) {
     using namespace pt2;
     const auto started=Clock::now();
     const size_t k=primary.k,groups=primary.groups.size(),limbs=k ? (k-1)/64 : 0;
+    const size_t session_budget=budget;
+    const size_t source_reservation=prepare ? PrefixContext::reservation(groups,roots,workers.count()) : 0;
+    if(prepare)budget=memory_left(budget,source_reservation,"ENPT2 prefix session state");
     const auto &basis=*primary.native;
     const size_t open=basis.maximum_open()+1;
     const size_t matrix_bytes=bytes_for(k,bytes_for(k,sizeof(double)));
@@ -1199,32 +1147,27 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     lane_bytes=checked_add(lane_bytes,path_bytes);
     lane_bytes=checked_add(lane_bytes,(2*radix_bins+1)*sizeof(size_t));
     if(root_weight_count)lane_bytes=checked_add(lane_bytes,roots);
-    const size_t rank_bytes=checked_add(path_bytes+sizeof(size_t),bytes_for(roots,sizeof(double)));
+    const size_t rank_bytes=checked_add(path_bytes+sizeof(size_t),bytes_for(roots,
+        sizeof(double)));
     const size_t move_bytes=k<=Transfer::packed_orbitals ? 0 : sizeof(Transfer);
-    const size_t stored_limbs=Link::inline_high(k) ? 0 : limbs;
-    const size_t record_bytes=checked_add(sizeof(Link)+move_bytes,bytes_for(stored_limbs,sizeof(Occupation::Limb)));
+    const size_t record_bytes=sizeof(Link)+move_bytes;
     const size_t task_bytes=checked_add(sizeof(Counts)+sizeof(Prefix)+sizeof(size_t),bytes_for(roots,sizeof(Root)));
-    size_t population=0,draws=0;
-    if(sampling) {
-        feasible_prefixes(primary,sampling->depth,[&](size_t){++population;});
-        draws=std::min(sampling->draws,population);
-        const size_t sample_bytes=checked_add(sizeof(Prefix)+3*sizeof(size_t),bytes_for(roots,2*sizeof(double)));
-        fixed=checked_add(fixed,bytes_for(checked_add(population,draws),task_bytes));
-        fixed=checked_add(fixed,bytes_for(draws,sample_bytes));
-        fixed=checked_add(fixed,checked_add(sizeof(std::mt19937_64),bytes_for(roots,2*sizeof(Root))));
-    }
-    const bool comb=sampling && sampling->comb_replicates && draws<population;
-    if(comb) {
-        fixed=checked_add(fixed,bytes_for(population,sizeof(double)+2*sizeof(size_t)+sizeof(long double)));
-        fixed=checked_add(fixed,bytes_for(draws,sizeof(CombHit)+sizeof(size_t)+bytes_for(roots,2*sizeof(double))));
-        fixed=checked_add(fixed,checked_add(sizeof(long double),bytes_for(roots,2*sizeof(Sum))));
-    }
-    const size_t lane_task= sampling ? 0 : task_bytes;
+    const size_t lane_task=task_bytes;
     const size_t minimum_lane=checked_add(checked_add(lane_bytes,rank_bytes),checked_add(record_bytes,lane_task));
-    const size_t desired=std::min(workers.count(),std::max(size_t(1),sources/16));
+    size_t source_parallelism=1;
+    for(size_t p=0;prepare && p<k && source_parallelism<workers.count();++p)source_parallelism*=3;
+    const size_t desired=prepare ? std::min(workers.count(),source_parallelism) :
+        std::min(workers.count(),std::max(size_t(1),sources/16));
     size_t available=memory_left(budget,fixed,"ENPT2 shared workspace");
     memory_left(available,minimum_lane,"ENPT2 minimum worker workspace");
     const size_t minimum_workspace=checked_add(fixed,minimum_lane);
+    // Optional parent occupation fields save quadratic work for every Q target.
+    // Reserve before sizing arenas; low-memory calls retain the direct formula.
+    const size_t field_count=prepare ? bytes_for(groups,k+1) : 0;
+    const size_t field_bytes=bytes_for(field_count,sizeof(double));
+    const bool cached_fields=field_count && field_bytes<=std::min(size_t(256)*1024*1024,available/16)
+        && field_bytes<=available-std::min(desired,available/minimum_lane)*minimum_lane;
+    if(cached_fields){fixed+=field_bytes;available-=field_bytes;}
     const size_t table_cap=std::min(size_t(16)*1024*1024,(available-minimum_lane)/32);
     std::vector<std::vector<double>> diagonal_factors(open);
     size_t factor_bytes=0;
@@ -1264,11 +1207,10 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
         --sampled_depth;
         census_bytes=census_reservation(census_buckets/3);
     }
-    const bool census_ready=desired>=4 && sources>=256 && census_bytes<available/32
+    const bool census_ready=!prepare && desired>=4 && sources>=256 && census_bytes<available/32
         && census_bytes<=available-minimum_lane;
-    const bool adaptive=!sampling && census_ready;
-    const bool fine_adaptive=sampling && sampling->depth<sampled_depth && census_ready;
-    if(adaptive || fine_adaptive) {
+    const bool adaptive=census_ready;
+    if(adaptive) {
         fixed=checked_add(fixed,census_bytes);
         available-=census_bytes;
     }
@@ -1334,7 +1276,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     const auto source_index_started=Clock::now();
     std::unique_ptr<PrefixSources> prefix_sources;
     size_t source_index_bytes=0;
-    if((adaptive || sampling) && sources>=4096) {
+    if(adaptive && sources>=4096) {
         const int index_depth=std::min(primary.k,8);
         const size_t reservation=PrefixSources::reservation(index_depth,sources);
         const size_t lanes=std::min(desired,available/minimum_reserved_lane);
@@ -1347,12 +1289,12 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     }
     const size_t source_index_ns=ns(source_index_started);
     const size_t active=std::min(desired,available/minimum_reserved_lane);
-    const size_t to_schedule=std::min(4*active,std::max(size_t(1),sources/16));
-    int depth=sampling ? sampling->depth : 0;
-    size_t tasks=sampling ? population : 1;
+    const size_t to_schedule=prepare ? 4*active : std::min(4*active,std::max(size_t(1),sources/16));
+    int depth=0;
+    size_t tasks=1;
     // Keep the initial prefix tasks and their reductions bounded. A lane
     // splits a heavy prefix depth-first without adding scheduler metadata.
-    while(!sampling && tasks<to_schedule && size_t(depth)<k &&
+    while(tasks<to_schedule && size_t(depth)<k &&
           bytes_for(3*tasks,task_bytes)<=available-active*(minimum_reserved_lane-lane_task)) {
         ++depth;
         tasks*=3;
@@ -1362,12 +1304,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
         const size_t task_space=available-active*(minimum_reserved_lane-lane_task);
         task_capacity=std::min((large_census ? 64 : 16)*tasks,task_space/task_bytes);
     }
-    size_t fine_capacity=draws;
-    if(fine_adaptive) {
-        const size_t extra_tasks=(available-active*minimum_reserved_lane)/task_bytes;
-        fine_capacity=draws+std::min(std::max(16*draws,16*active)-draws,extra_tasks);
-    }
-    const size_t partitions=checked_add(bytes_for(task_capacity,lane_task),bytes_for(fine_capacity-draws,task_bytes));
+    const size_t partitions=bytes_for(task_capacity,lane_task);
     const size_t lane_goal=std::max(size_t(64)*1024*1024,minimum_reserved_lane-lane_task);
     const size_t lane_limit=std::min(lane_goal,(available-partitions)/active);
     const size_t cache_entry=path_bytes+sizeof(size_t);
@@ -1386,7 +1323,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     const size_t scratch=checked_add(lane_bytes,checked_add(cache_bytes,checked_add(tile*rank_bytes,slots*record_bytes)));
     const size_t workspace=checked_add(fixed,checked_add(partitions,active*scratch));
     const size_t peak=checked_add(workspace,new_table_bytes);
-    const auto tables=coulomb_exchange_tables(eri,workers);
+    auto tables=coulomb_exchange_tables(eri,workers);
     // The occupation-only part is h' n + n^T M n / 2. For distinct
     // orbitals M=J-K/2. Its exchange contribution for two open shells is
     // restored by the +1/2 in the angular factors above.
@@ -1409,185 +1346,76 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
         (1+n*(largest_one+n*largest_two));
     std::vector<double> electronic(roots);
     for(size_t r=0;r<roots;++r)electronic[r]=energies[r]-offset;
+    std::vector<double> occupation_fields(cached_fields ? field_count : 0);
+    if(cached_fields)workers.run(groups,[&](size_t id,size_t) {
+        if(!weights[id])return;
+        auto *fields=occupation_fields.data()+id*(k+1);
+        const auto &key=primary.groups[id].block->key;
+        const auto *linear=occupation_terms.data()+k*k;
+        for(size_t p=0;p<k;++p) {
+            fields[p]=linear[p];
+            for_occupied(key,[&](int q,int n){fields[p]+=occupation_terms[p*k+q]*n;});
+        }
+        double energy=0.;
+        for_occupied(key,[&](int p,int n) {
+            const auto *row=occupation_terms.data()+size_t(p)*k;
+            double field=linear[p]+0.5*n*row[p];
+            for_occupied(key,[&](int q,int nq){if(q<p)field+=row[q]*nq;});
+            energy+=n*field;
+        });
+        fields[k]=energy;
+    },16,active);
     const Context ctx{primary,one,eri,coefficients,electronic.data(),roots,eps,tolerance,diagonal_guard,
                       ordered,weights,root_weights,tables,
                       occupation_terms,spin,sites,
                       diagonal_factors,bank.get(),prefix_sources.get(),maximum_block_open,maximum_factor_input,
-                      block_screening};
+                      block_screening,cached_fields ? &occupation_fields : nullptr};
+    if(prepare) {
+        *prepare=std::make_shared<PrefixContext>(ctx,workers,active,depth,tasks,slots,limbs,tile,cached_paths,
+            block_rows,electrons,diagonal_terms,
+            checked_add(peak,source_reservation),session_budget,std::move(weights),std::move(root_weights),
+            std::move(tables),std::move(occupation_terms),std::move(occupation_fields),std::move(spin),std::move(sites),
+            std::move(diagonal_factors),std::move(bank));
+        (*prepare)->stats["minimum_workspace_bytes"]=checked_add(minimum_workspace,source_reservation);
+        return {};
+    }
     const auto planning_started=Clock::now();
-    std::vector<Prefix> plan,fine_plan;
-    std::vector<size_t> sampled;
-    CombPlan comb_plan;
-    Context fine_ctx=ctx;
-    const auto plan_fine=[&] {
-        std::vector<Prefix> seeds;
-        seeds.reserve(sampled.size());
-        for(size_t batch:sampled)seeds.push_back(plan[batch]);
-        const size_t target_tasks=std::min(fine_capacity,std::max(sampled.size(),4*active));
-        fine_plan=plan_prefixes(fine_ctx,workers,active,depth,target_tasks,fine_capacity,sources,
-                                fine_adaptive && fine_capacity>sampled.size() ? sampled_depth : 0,slots,&seeds);
-    };
-    if(sampling) {
-        plan.reserve(population);
-        feasible_prefixes(primary,depth,[&](size_t code){plan.push_back({code,depth});});
-        fine_ctx.eps=sampling->fine_eps;
-        if(fine_ctx.eps==0.)fine_ctx.ordered.doubles=fine_ctx.ordered.singles=false;
-        if(!comb) {
-            sampled=sample_prefixes(population,draws,sampling->seed);
-            plan_fine();
-        }
-    } else plan=plan_prefixes(ctx,workers,active,depth,tasks,task_capacity,sources,
-                              adaptive ? sampled_depth : 0,slots);
-    const auto order_tasks=[](const auto &prefixes,bool sort_by_cost) {
-        std::vector<size_t> order(prefixes.size());
-        std::iota(order.begin(),order.end(),0);
-        if(sort_by_cost)std::sort(order.begin(),order.end(),[&](size_t a,size_t b) {
-            return prefixes[a].cost==prefixes[b].cost ? a<b : prefixes[a].cost>prefixes[b].cost;
-        });
-        return order;
-    };
-    const auto dispatch=order_tasks(plan,adaptive);
-    size_t planning_ns=ns(planning_started);
-    ENPT2 result;
-    result.roots.resize(roots);
+    auto plan=plan_prefixes(ctx,workers,active,depth,tasks,task_capacity,sources,adaptive ? sampled_depth : 0,slots);
+    std::vector<size_t> dispatch(plan.size());std::iota(dispatch.begin(),dispatch.end(),0);
+    if(adaptive)std::stable_sort(dispatch.begin(),dispatch.end(),[&](size_t a,size_t b){return plan[a].cost>plan[b].cost;});
+    const size_t planning_ns=ns(planning_started);
+    ENPT2 result;result.roots.resize(roots);
     std::vector<Root> partial(plan.size()*roots);
-    std::vector<Root> fine_partial(fine_plan.size()*roots);
     std::vector<Counts> counts(plan.size());
-    std::vector<Counts> fine_counts(fine_plan.size());
-    const auto run_tasks=[&](bool coarse,bool fine) {
-        const size_t fine_tasks=fine ? fine_plan.size() : 0;
-        const auto fine_dispatch=fine ? order_tasks(fine_plan,fine_adaptive) : std::vector<size_t>{};
-        // The prefix number fixes the reduction order even with dynamic dispatch.
-        std::atomic<size_t> next{0};
-        workers.each_worker([&](size_t) {
-            Context local=fine ? fine_ctx : ctx;
-            bool coarse_mode=!fine;
-            Scratch scratchpad(local,slots,limbs,tile,cached_paths,block_rows,electrons,diagonal_terms);
-            std::vector<unsigned char> digits(k);
-            const auto evaluate=[&](const Prefix &prefix,Root *roots_out,Counts &stats) {
-                const int initial=prefix.depth;
-                size_t code=prefix.code;
-                for(int p=initial;p>0;--p) {digits[p-1]=code%3;code/=3;}
-                int current=initial;
-                for(;;) {
-                    if(!scratchpad.process(digits.data(),current,roots_out,stats)) {
-                        ++stats.splits;
-                        digits[current++]=0;
-                        continue;
-                    }
-                    while(current>initial && digits[current-1]==2)--current;
-                    if(current==initial)break;
-                    ++digits[current-1];
-                }
-            };
+    std::atomic<size_t> next{0};
+    workers.each_worker([&](size_t) {
+        Scratch scratchpad(ctx,slots,limbs,tile,cached_paths,block_rows,electrons,diagonal_terms);
+        std::vector<unsigned char> digits(k);
+        for(;;) {
+            const size_t item=next.fetch_add(1,std::memory_order_relaxed);
+            if(item>=dispatch.size())break;
+            const size_t task=dispatch[item];const auto &prefix=plan[task];
+            size_t code=prefix.code;
+            for(int p=prefix.depth;p>0;--p){digits[p-1]=code%3;code/=3;}
+            int current=prefix.depth;
             for(;;) {
-                const size_t item=next.fetch_add(1,std::memory_order_relaxed);
-                if(item<fine_tasks) {
-                    const size_t task=fine_dispatch[item];
-                    evaluate(fine_plan[task],fine_partial.data()+task*roots,fine_counts[task]);
-                    continue;
+                if(!scratchpad.process(digits.data(),current,partial.data()+task*roots,counts[task])) {
+                    ++counts[task].splits;digits[current++]=0;continue;
                 }
-                const size_t coarse_item=item-fine_tasks;
-                if(!coarse || coarse_item>=plan.size())break;
-                if(!coarse_mode) {
-                    local.eps=eps;
-                    local.ordered=ordered;
-                    coarse_mode=true;
-                }
-                const size_t task=dispatch[coarse_item];
-                evaluate(plan[task],partial.data()+task*roots,counts[task]);
+                while(current>prefix.depth && digits[current-1]==2)--current;
+                if(current==prefix.depth)break;
+                ++digits[current-1];
             }
-        },active);
-    };
-    if(comb) {
-        run_tasks(true,false);
-        const auto comb_started=Clock::now();
-        comb_plan=CombPlan(partial,roots,draws,sampling->comb_replicates,sampling->seed);
-        // Keep every draw for the estimator, but schedule each prefix once.
-        sampled.reserve(draws);
-        sampled.assign(comb_plan.exact.begin(),comb_plan.exact.end());
-        for(const auto &hit:comb_plan.hits)sampled.push_back(hit.prefix);
-        keep_unique(sampled);
-        plan_fine();
-        fine_partial.resize(fine_plan.size()*roots);
-        fine_counts.resize(fine_plan.size());
-        planning_ns+=ns(comb_started);
-        run_tasks(false,true);
-    } else run_tasks(true,sampling!=nullptr);
-    Counts totals;
-    size_t largest_task=0;
+        }
+    },active);
+    Counts totals;size_t largest_task=0;
     for(size_t task=0;task<plan.size();++task) {
         totals.merge(counts[task]);
-        largest_task=std::max(largest_task,counts[task].contract_ns+counts[task].generate_ns+counts[task].sort_ns);
+        largest_task=std::max(largest_task,counts[task].generate_ns+counts[task].sort_ns+counts[task].contract_ns);
         for(size_t r=0;r<roots;++r)result.roots[r].merge(partial[task*roots+r]);
     }
     for(const auto &root:result.roots)
         if(!std::isfinite(root.energy.total()))throw std::runtime_error("nonfinite ENPT2 total correction");
-    if(sampling) {
-        const size_t coarse_connections=totals.connections;
-        result.fine_roots.resize(roots);
-        result.sampled_prefixes.reserve(sampled.size());
-        result.batch_differences.resize(sampled.size()*roots);
-        std::vector<Root> fine_batch(roots);
-        size_t leaf=0;
-        const auto ancestor=[&](const Prefix &prefix) {
-            size_t code=prefix.code;
-            for(int d=prefix.depth;d>depth;--d)code/=3;
-            return code;
-        };
-        for(size_t batch=0;batch<sampled.size();++batch) {
-            const size_t task=sampled[batch];
-            const size_t code=plan[task].code;
-            result.sampled_prefixes.push_back(code);
-            std::fill(fine_batch.begin(),fine_batch.end(),Root{});
-            // Fine leaves are in prefix order. Sum each parent's children
-            // before using its paired difference as a statistical sample.
-            while(leaf<fine_plan.size() && ancestor(fine_plan[leaf])==code) {
-                const auto &fine=fine_counts[leaf];
-                totals.merge(fine);
-                largest_task=std::max(largest_task,fine.generate_ns+fine.sort_ns+fine.contract_ns);
-                for(size_t r=0;r<roots;++r)fine_batch[r].merge(fine_partial[leaf*roots+r]);
-                ++leaf;
-            }
-            for(size_t r=0;r<roots;++r) {
-                const auto &estimate=fine_batch[r];
-                result.fine_roots[r].merge(estimate);
-                const auto &old=partial[task*roots+r].energy;
-                const double difference=(estimate.energy.value-old.value)+(estimate.energy.error-old.error);
-                if(!std::isfinite(difference))throw std::runtime_error("nonfinite ENPT2 batch difference");
-                result.batch_differences[batch*roots+r]=difference;
-            }
-        }
-        for(const auto &root:result.fine_roots)
-            if(!std::isfinite(root.energy.total()))throw std::runtime_error("nonfinite ENPT2 sampled correction");
-        if(comb) {
-            const auto add=[&](std::vector<Sum> &sum,size_t prefix,double weight) {
-                const size_t batch=std::lower_bound(sampled.begin(),sampled.end(),prefix)-sampled.begin();
-                for(size_t r=0;r<roots;++r)sum[r].add(weight*result.batch_differences[batch*roots+r]);
-            };
-            std::vector<Sum> exact(roots),estimate(roots);
-            for(size_t prefix:comb_plan.exact)add(exact,prefix,1.);
-            result.comb_estimates.reserve(comb_plan.replicas*roots);
-            for(size_t replica=0;replica<comb_plan.replicas;++replica) {
-                estimate=exact;
-                for(size_t tooth=0;tooth<comb_plan.teeth;++tooth) {
-                    const auto &hit=comb_plan.hits[replica*comb_plan.teeth+tooth];
-                    add(estimate,hit.prefix,hit.weight);
-                }
-                for(const auto &sum:estimate)result.comb_estimates.push_back(sum.total());
-            }
-            result.stats["comb_replicates"]=comb_plan.replicas;
-            result.stats["comb_teeth"]=comb_plan.teeth;
-            result.stats["comb_pilot_requests"]=comb_plan.pilot;
-            result.stats["comb_deterministic_prefixes"]=comb_plan.exact.size();
-            result.stats["comb_cached_requests"]=draws-sampled.size();
-        }
-        result.stats["batch_population"]=population;
-        result.stats["sampled_batches"]=sampled.size();
-        result.stats["fine_tasks"]=fine_plan.size();
-        result.stats["coarse_connection_records"]=coarse_connections;
-        result.stats["sampled_connection_records"]=totals.connections-coarse_connections;
-    }
     result.stats.insert({{"source_configurations",sources},{"active_workers",active},{"initial_tasks",plan.size()},
         {"batches",totals.leaves},{"batch_splits",totals.splits},{"streamed_targets",totals.singletons},
         {"transfer_visits",totals.visits},{"screened_transfers",totals.screened},

@@ -13,6 +13,7 @@ PySCF is required for the XYZ input route.
 import argparse
 from collections import Counter
 from itertools import count
+from pathlib import Path
 import re
 from time import perf_counter
 
@@ -107,21 +108,11 @@ def build_parser():
     davidson = parser.add_argument_group('Davidson solver')
     perturbation = parser.add_argument_group('Epstein–Nesbet perturbation theory')
     perturbation.add_argument('--enpt2', action='store_true', help='compute ENPT2 after the final Davidson solve')
-    perturbation.add_argument('--enpt2-eps', type=float, default=0.,
-                              help='ENPT2 contribution cutoff in hartree (default: 0)')
-    perturbation.add_argument('--enpt2-eps-coarse', type=float,
-                              help='enable semistochastic ENPT2 using this deterministic cutoff')
-    perturbation.add_argument('--enpt2-sample-batches', type=int, default=64,
-                              help='external prefix sampling budget (default: 64)')
-    perturbation.add_argument('--enpt2-comb-replicates', type=int,
-                              help='enable hybrid comb sampling with this many independent combs')
-    perturbation.add_argument('--enpt2-prefix-depth', type=int,
-                              help='fixed occupation sites per sampled prefix (default: up to 6)')
-    perturbation.add_argument('--enpt2-seed', type=int, default=0, help='prefix sampling seed (default: 0)')
-    perturbation.add_argument('--enpt2-screening', choices=('strict', 'block'), default='block',
-                              help='screen whole occupation pairs or individual CSF pairs (default: block)')
-    perturbation.add_argument('--enpt2-denominator-tol', type=float, default=1e-10,
-                              help='minimum absolute denominator guard in hartree (default: 1e-10)')
+    perturbation.add_argument('--enpt2-relative-error', type=float, default=2e-3,
+                              help='relative one-sigma target for every PT2 root; 0 requests exact PT2 (default: 0.002)')
+    perturbation.add_argument('--enpt2-seed', type=int, default=0, help='sampling seed (default: 0)')
+    perturbation.add_argument('--enpt2-checkpoint', type=Path,
+                              help='save a prefix checkpoint here and resume it when present')
     source = space.add_mutually_exclusive_group(required=True)
     source.add_argument('--integrals')
     source.add_argument('--xyz')
@@ -178,18 +169,10 @@ def configure_driver(args, parser):
         parser.error('--stop-growth-fraction must be in [0, 1]')
     if min(args.davidson_block_size, args.davidson_jd_iterations) < 0:
         parser.error('Davidson block size and JD iterations must be nonnegative')
-    if any(not np.isfinite(value) or value < 0 for value in (args.enpt2_eps, args.enpt2_denominator_tol)):
-        parser.error('ENPT2 thresholds must be finite and nonnegative')
-    if args.enpt2_eps_coarse is not None:
-        if not args.enpt2 or not args.enpt2_eps <= args.enpt2_eps_coarse < np.inf:
-            parser.error('require --enpt2 and a finite --enpt2-eps-coarse >= --enpt2-eps')
-        if args.enpt2_sample_batches < 2 or not 0 <= args.enpt2_seed < 2**64:
-            parser.error('require at least two ENPT2 sample batches and an unsigned 64-bit seed')
-        if args.enpt2_prefix_depth is not None and not 0 <= args.enpt2_prefix_depth <= 13:
-            parser.error('--enpt2-prefix-depth must be between zero and 13')
-    if args.enpt2_comb_replicates is not None and (
-            args.enpt2_eps_coarse is None or not 2 <= args.enpt2_comb_replicates <= args.enpt2_sample_batches):
-        parser.error('--enpt2-comb-replicates requires a coarse cutoff and a count between 2 and sample batches')
+    if not np.isfinite(args.enpt2_relative_error) or args.enpt2_relative_error < 0:
+        parser.error('--enpt2-relative-error must be finite and nonnegative')
+    if not 0 <= args.enpt2_seed < 2**64:
+        parser.error('--enpt2-seed must fit an unsigned 64-bit integer')
 
 
 def initial_space(args, parser, ham, nelec):
@@ -390,42 +373,32 @@ def run_hci(args, parser, started):
         print(f'root={root} energy={energy:.12f} hartree')
     if args.enpt2:
         start = perf_counter()
-        options = dict(eps=args.enpt2_eps, denominator_tol=args.enpt2_denominator_tol,
-                       screening=args.enpt2_screening)
-        sampled = args.enpt2_eps_coarse is not None
         try:
-            if sampled:
-                correction = op.native_semistochastic_enpt2(
-                    energies, vectors, eps_coarse=args.enpt2_eps_coarse,
-                    sample_batches=args.enpt2_sample_batches, prefix_depth=args.enpt2_prefix_depth,
-                    seed=args.enpt2_seed, comb_replicates=args.enpt2_comb_replicates, **options)
+            if args.enpt2_checkpoint is None:
+                correction = op.native_enpt2(energies, vectors,
+                    eps_variational=args.eps, relative_error=args.enpt2_relative_error, seed=args.enpt2_seed, progress=not args.quiet)
             else:
-                correction = op.native_enpt2(energies, vectors, **options)
+                checkpoint = args.enpt2_checkpoint
+                with op.prepare_native_enpt2(energies, vectors, eps_variational=args.eps, seed=args.enpt2_seed,
+                        checkpoint=checkpoint if checkpoint.exists() else None, progress=not args.quiet) as session:
+                    try:
+                        correction = session.estimate(relative_error=args.enpt2_relative_error)
+                    finally:
+                        session.save_checkpoint(checkpoint)
         except ValueError as exc:
             parser.exit(1, f'{parser.prog}: {exc}\n')
         timing['enpt2'] = perf_counter()-start
         for root, delta in enumerate(correction.corrections):
-            total = f'root={root} enpt2={delta:.12f} corrected_energy={correction.corrected_energies[root]:.12f} hartree'
-            if sampled:
-                print(f'{total} enpt2_se={correction.standard_errors[root]:.6g} '
-                      f'coarse_enpt2={correction.coarse_corrections[root]:.12f} '
-                      f'evaluated_min_abs_denominator={correction.evaluated_minimum_abs_denominators[root]:.6g}')
-            else:
-                print(f'{total} positive_denominators={correction.positive_denominator_counts[root]} '
-                      f'min_abs_denominator={correction.minimum_abs_denominators[root]:.6g}')
+            print(f'root={root} enpt2={delta:.12f} corrected_energy={correction.corrected_energies[root]:.12f} '
+                  f'hartree enpt2_se={correction.standard_errors[root]:.6g} '
+                  f'precision_status={correction.precision_status}')
         peak = correction.stats['peak_tracked_memory_bytes']
         peak_memory = max(peak_memory, peak)
-        summary = f'ENPT2 cutoff={correction.eps:g} hartree, screening={args.enpt2_screening}'
-        if sampled:
-            summary += f', coarse cutoff={correction.eps_coarse:g}'
-            if correction.batch_population:
-                summary += (f', sampled prefixes={len(correction.sampled_prefixes)}/{correction.batch_population}'
-                            f', seed={correction.seed}')
-            if correction.stats.get('comb_replicates'):
-                summary += (f', comb replicates={correction.stats["comb_replicates"]}'
-                            f', exact prefixes={correction.stats["comb_deterministic_prefixes"]}'
-                            f', cached requests={correction.stats["comb_cached_requests"]}')
-        print(f'{summary}, tracked peak memory {peak/1024**2:.2f} MiB')
+        print(f'ENPT2 relative target={args.enpt2_relative_error:g}, '
+              f'eps2_deterministic={correction.stats["eps2_deterministic"]:g}, '
+              f'fine external CSFs visited={correction.stats.get("fine_external_csfs", 0):,}, '
+              f'cached prefixes={correction.stats["cached_prefixes"]}/{correction.stats["prefix_population"]}, '
+              f'precision_status={correction.precision_status}, tracked peak memory {peak/1024**2:.2f} MiB')
         if args.sci_stats:
             print(f'enpt2_stats {correction.stats}')
     wall = perf_counter()-started

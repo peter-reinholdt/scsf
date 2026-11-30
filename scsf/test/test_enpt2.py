@@ -35,16 +35,15 @@ def test_state_specific_correction_for_partial_configurations(kernel, eps):
 
     op = scsf.csf_structured_op(ham, wfn, strategy=kernel, nthreads=2)
     assert tuple(op.labels()) != tuple(op.labels(native=True))
-    result = op.enpt2(energies, vectors, eps=eps, screening='strict')
-    assert isinstance(result, scsf.ENPT2Result)
+    result = op._reference_enpt2(energies, vectors, eps=eps, screening='strict')
     np.testing.assert_allclose(result.corrections, expected, atol=1e-11, rtol=0)
     np.testing.assert_allclose(result.minimum_abs_denominators, minimum, atol=2e-14, rtol=0)
     np.testing.assert_array_equal(result.positive_denominator_counts, positive)
     np.testing.assert_array_equal(result.corrected_energies, energies+result.corrections)
-    native = op.native_enpt2(energies, op.to_native_order(vectors), eps=eps, screening='strict')
+    native = op._reference_enpt2(energies, op.to_native_order(vectors), canonical=True, eps=eps, screening='strict')
     np.testing.assert_array_equal(native.corrections, result.corrections)
     for r in range(energies.size):
-        one = op.enpt2(energies[r], vectors[:, r], eps=eps, screening='strict')
+        one = op._reference_enpt2(energies[r], vectors[:, r], eps=eps, screening='strict')
         np.testing.assert_allclose(one.corrections, expected[r:r+1], atol=1e-11, rtol=0)
 
 
@@ -64,7 +63,7 @@ def test_labeled_layouts_and_mixed_sectors(cutoff):
         for ordered in (False, True):
             op = scsf.csf_structured_op(ham, basis(5, 4, 0, labels, symmetry=symmetry),
                                        nthreads=2, ordered_hci=ordered)
-            actual = op.enpt2(energies, v[:, :2], eps=cutoff, screening='strict')
+            actual = op._reference_enpt2(energies, v[:, :2], eps=cutoff, screening='strict')
             np.testing.assert_allclose(actual.corrections, expected, atol=1e-11, rtol=0)
 
 
@@ -77,9 +76,9 @@ def test_molecular_reference_projection(path, spin):
     energies, vectors = e[:2]+ham.ecore, v[:, :2]
     expected, _, _ = exact_correction(ham, labels, external, spin, energies, vectors, 0.)
     op = scsf.csf_structured_op(ham, basis(ham.nbasis, nelec, spin, labels), strategy='cih', nthreads=2)
-    np.testing.assert_allclose(op.enpt2(energies, vectors, screening='strict').corrections,
+    np.testing.assert_allclose(op._reference_enpt2(energies, vectors, screening='strict').corrections,
                                expected, atol=1e-11, rtol=0)
-    np.testing.assert_allclose(op.enpt2(energies, vectors, screening='block').corrections,
+    np.testing.assert_allclose(op._reference_enpt2(energies, vectors, screening='block').corrections,
                                expected, atol=1e-11, rtol=0)
 
 
@@ -89,25 +88,25 @@ def test_signed_interference_cutoff_and_denominator_guard():
     wfn = basis(3, 1, 1, ['u00', '0u0'])
     op = scsf.csf_structured_op(ham, wfn, nthreads=1)
     v = np.array([[1., 1.], [-1., 1.]])/np.sqrt(2.)
-    result = op.enpt2([.5, .5], v)
+    result = op._reference_enpt2([.5, .5], v)
     assert result.corrections == pytest.approx([0., .015625], abs=1e-15)
     assert result.positive_denominator_counts.tolist() == [0, 1]
     assert np.isinf(result.minimum_abs_denominators[0])
     assert result.minimum_abs_denominators[1] == 2.
-    assert op.enpt2(.5, [1., 0.], eps=.125, screening='strict').corrections[0] == 0.
-    assert op.enpt2(.5, [1., 0.], eps=np.nextafter(.125, 0.), screening='strict').corrections[0] == .0078125
+    assert op._reference_enpt2(.5, [1., 0.], eps=.125, screening='strict').corrections[0] == 0.
+    assert op._reference_enpt2(.5, [1., 0.], eps=np.nextafter(.125, 0.), screening='strict').corrections[0] == .0078125
 
     one[2, 2] = 0.
     degenerate = scsf.csf_structured_op(scsf.Hamiltonian(.5, one, np.zeros((3,)*4)), wfn, nthreads=1)
-    assert degenerate.enpt2(.5, v[:, 0]).corrections[0] == 0.
+    assert degenerate._reference_enpt2(.5, v[:, 0]).corrections[0] == 0.
     with pytest.raises(ValueError, match='root 0, CSF 00u.*denominator=0'):
-        degenerate.enpt2(.5, [1., 0.], denominator_tol=0.)
-    assert degenerate.enpt2(.5, v[:, 0]).corrections[0] == 0.
+        degenerate._reference_enpt2(.5, [1., 0.], denominator_tol=0.)
+    assert degenerate._reference_enpt2(.5, v[:, 0]).corrections[0] == 0.
     one[2, 2] = 5e-11
     close = scsf.csf_structured_op(scsf.Hamiltonian(.5, one, np.zeros((3,)*4)), wfn, nthreads=1)
     with pytest.raises(ValueError, match='denominator within tolerance'):
-        close.enpt2(.5, [1., 0.])
-    assert close.enpt2(.5, [1., 0.], denominator_tol=1e-12).corrections[0] == -.125**2/5e-11
+        close._reference_enpt2(.5, [1., 0.])
+    assert close._reference_enpt2(.5, [1., 0.], denominator_tol=1e-12).corrections[0] == -.125**2/5e-11
 
 
 def test_whole_block_screening_includes_weak_signed_terms():
@@ -125,15 +124,15 @@ def test_whole_block_screening_includes_weak_signed_terms():
     energy = np.array([-30.])
     expected, _, _ = exact_correction(ham, labels, external, 0, energy, vector[:, None], 0.)
     op = scsf.csf_structured_op(ham, basis(5, 4, 0, labels), strategy='nminus2', nthreads=1)
-    strict = op.enpt2(energy, vector, eps=cutoff, screening='strict')
-    block = op.enpt2(energy, vector, eps=cutoff)
+    strict = op._reference_enpt2(energy, vector, eps=cutoff, screening='strict')
+    block = op._reference_enpt2(energy, vector, eps=cutoff)
     assert block.stats['block_contractions'] > 0
     assert abs(block.corrections[0]-strict.corrections[0]) > 1e-9
     np.testing.assert_allclose(block.corrections, expected, atol=1e-12, rtol=0)
     op = scsf.csf_structured_op(ham, basis(5, 4, 0, labels+['22000']), strategy='nminus2', nthreads=1)
     vectors = np.array([[1., 0.], [0., 0.], [0., 1.]])
-    both = op.enpt2([-30., -31.], vectors, eps=.2, screening='block')
-    separate = [op.enpt2(e, v, eps=.2, screening='block').corrections[0]
+    both = op._reference_enpt2([-30., -31.], vectors, eps=.2, screening='block')
+    separate = [op._reference_enpt2(e, v, eps=.2, screening='block').corrections[0]
                 for e, v in zip([-30., -31.], vectors.T)]
     np.testing.assert_allclose(both.corrections, separate, atol=1e-13, rtol=0)
 
@@ -146,11 +145,11 @@ def test_bounded_batches_stream_oversized_targets_and_preserve_operator():
     e, v = np.linalg.eigh(hamiltonian_block(ham, labels, labels, 0))
     energy, vector = e[0]+ham.ecore, v[:, 0]
     wide = scsf.csf_structured_op(ham, wfn, nthreads=4, ordered_hci=False)
-    expected = wide.enpt2(energy, vector)
+    expected = wide._reference_enpt2(energy, vector)
     assert expected.stats['diagonal_factor_bytes'] > 0
     budget = expected.stats['minimum_tracked_memory_bytes']
     bounded = scsf.csf_structured_op(ham, wfn, nthreads=4, ordered_hci=False, max_mem=budget)
-    actual = bounded.enpt2(energy, vector, screening='strict')
+    actual = bounded._reference_enpt2(energy, vector, screening='strict')
     assert actual.stats['batch_splits'] and actual.stats['streamed_targets']
     assert actual.stats['peak_tracked_memory_bytes'] <= budget
     assert actual.stats['rank_tile_rows'] == 1
@@ -159,13 +158,13 @@ def test_bounded_batches_stream_oversized_targets_and_preserve_operator():
     np.testing.assert_array_equal(actual.contributing_csfs, expected.contributing_csfs)
     np.testing.assert_allclose(actual.minimum_abs_denominators, expected.minimum_abs_denominators,
                                atol=1e-12, rtol=0)
-    block = bounded.enpt2(energy, vector, screening='block')
+    block = bounded._reference_enpt2(energy, vector, screening='block')
     assert block.stats['block_factor_bytes'] == 0
     assert block.stats['peak_tracked_memory_bytes'] <= budget
     np.testing.assert_allclose(block.corrections, expected.corrections, atol=1e-11, rtol=0)
     insufficient = scsf.csf_structured_op(ham, wfn, nthreads=4, ordered_hci=False, max_mem=budget-1)
     with pytest.raises(MemoryError, match='ENPT2 minimum worker workspace'):
-        insufficient.enpt2(energy, vector)
+        insufficient._reference_enpt2(energy, vector)
     np.testing.assert_allclose(insufficient.matvec(vector), (energy-ham.ecore)*vector, atol=1e-11, rtol=0)
 
 
@@ -177,17 +176,17 @@ def test_wide_occupation_key_and_full_variational_space(k):
     pairs = k*(k+1)//2
     ham = scsf.PackedHamiltonian(2., one, np.zeros(pairs*(pairs+1)//2))
     op = scsf.csf_structured_op(ham, basis(k, 1, 1, ['u'+'0'*(k-1)]), nthreads=1)
-    result = op.enpt2(2., [1.])
+    result = op._reference_enpt2(2., [1.])
     assert result.corrections[0] == pytest.approx(-.25/(k-1)-.0625, abs=1e-15)
     assert result.contributing_csfs[0] == 2
     op = scsf.csf_structured_op(ham, basis(k, 1, 1), nthreads=2)
     energies, vectors = np.linalg.eigh(one)
-    result = op.enpt2(energies[0]+ham.ecore, vectors[:, 0])
+    result = op._reference_enpt2(energies[0]+ham.ecore, vectors[:, 0])
     assert result.corrections[0] == 0. and result.contributing_csfs[0] == 0
     with pytest.raises(ValueError, match='normalized'):
-        op.enpt2(2., np.zeros(k))
+        op._reference_enpt2(2., np.zeros(k))
     with pytest.raises(TypeError, match='real'):
-        op.enpt2(2., vectors[:, 0].astype(complex))
+        op._reference_enpt2(2., vectors[:, 0].astype(complex))
 
 
 @pytest.mark.parametrize('k', [64, 65])
@@ -222,9 +221,9 @@ def test_double_transfers_with_closed_spectators_at_word_boundary(k):
 
     wfn = basis(k, 4+2*len(closed), 0, map(embed, labels))
     op = scsf.csf_structured_op(ham, wfn, strategy='particle-hole', nthreads=1, ordered_hci=False)
-    actual = op.enpt2(energies, vectors, eps=.12, screening='strict')
+    actual = op._reference_enpt2(energies, vectors, eps=.12, screening='strict')
     np.testing.assert_allclose(actual.corrections, expected, atol=1e-11, rtol=0)
-    block = op.enpt2(energies, vectors, screening='block')
+    block = op._reference_enpt2(energies, vectors, screening='block')
     expected, minimum, positive = exact_correction(dense, labels, external, 0, energies, vectors, 0.)
     assert block.stats['block_contractions'] > 0
     np.testing.assert_allclose(block.corrections, expected, atol=1e-11, rtol=0)
@@ -244,8 +243,8 @@ def test_adaptive_prefix_plan_matches_serial_screened_correction():
     serial = scsf.csf_structured_op(ham, wfn, nthreads=1, ordered_hci=False)
     budget = 16*1024**2
     adaptive = scsf.csf_structured_op(ham, wfn, nthreads=8, max_mem=budget)
-    expected = serial.enpt2(0., vector, eps=.001, screening='strict')
-    result = adaptive.enpt2(0., vector, eps=.001, screening='strict')
+    expected = serial._reference_enpt2(0., vector, eps=.001, screening='strict')
+    result = adaptive._reference_enpt2(0., vector, eps=.001, screening='strict')
     assert result.stats['adaptive_prefixes']
     assert result.stats['initial_tasks'] > 1
     assert result.stats['ordered_doubles'] and result.stats['ordered_singles']
@@ -256,7 +255,8 @@ def test_adaptive_prefix_plan_matches_serial_screened_correction():
 
 
 @pytest.mark.parametrize('natural', [False, True])
-def test_cli_enpt2_runs_only_on_the_final_basis(natural, monkeypatch, capsys):
+@pytest.mark.parametrize('quiet', [False, True])
+def test_cli_enpt2_runs_only_on_the_final_basis(natural, quiet, monkeypatch, capsys):
     original = scsf.csf_structured_op.native_enpt2
     seen = []
 
@@ -266,16 +266,19 @@ def test_cli_enpt2_runs_only_on_the_final_basis(natural, monkeypatch, capsys):
         return result
 
     monkeypatch.setattr(scsf.csf_structured_op, 'native_enpt2', capture)
-    screening = 'block' if natural else 'strict'
     csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--eps', '.05',
-                     '--enpt2', '--enpt2-eps', '.0001', '--nthreads', '2', '--quiet']
-                    + (['--enpt2-screening', 'strict'] if not natural else [])
-                    + (['--natorb', 'sci'] if natural else []))
+                     '--enpt2', '--enpt2-relative-error', '.01', '--nthreads', '2']
+                    + (['--natorb', 'sci'] if natural else []) + (['--quiet'] if quiet else []))
     output = capsys.readouterr().out
     assert len(seen) == 1
     ncsf, options, result = seen[0]
-    assert options['eps'] == .0001
-    assert options['screening'] == screening
+    assert options['relative_error'] == .01
+    assert options['eps_variational'] == .05
+    assert options['progress'] == (not quiet)
+    assert ('ENPT2 preparing:' in output) == (not quiet)
+    assert 'fine external CSFs visited=' in output
+    assert result.stats['eps2_deterministic'] == pytest.approx(.0005)
+    assert result.precision_status in ('complete', 'target_met', 'precision_miss', 'unresolved_zero_variance')
     assert f'ncsf={ncsf} energies=' in [line for line in output.splitlines() if line.startswith('iteration=')][-1]
     assert f'root=0 energy={result.variational_energies[0]:.12f}' in output
     assert f'root=0 enpt2={result.corrections[0]:.12f} corrected_energy={result.corrected_energies[0]:.12f}' in output

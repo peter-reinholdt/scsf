@@ -34,6 +34,11 @@ class StructuredHamiltonian {
     std::vector<double> diagonal_;
     bool diagonal_ready_=false;
     mutable std::mutex mutex_;
+    std::shared_ptr<structured::pt2::PrefixEngine> prefix_session_;
+    structured::pt2::PrefixProgress prefix_progress_;
+    void require_idle() const {
+        if(prefix_session_)throw std::logic_error("close the live ENPT2 prefix session before operator work");
+    }
 
     Stats kernel_info() const {
         return auxiliary_ ? auxiliary_->info() : grouped_ ? grouped_->info() : wide_cih_ ? wide_cih_->info() : direct_->info();
@@ -83,6 +88,7 @@ class StructuredHamiltonian {
         {
             pybind11::gil_scoped_release release;
             std::lock_guard<std::mutex> lock(mutex_);
+            require_idle();
             drop_workspace();
             const size_t working=checked_add(rdm_storage(),checked_add(one.nbytes(),two.nbytes()));
             const size_t tracked=checked_add(working,blocks ? blocks->bytes() : 0);
@@ -145,6 +151,7 @@ public:
         size_t old_metadata=0,old_coefficients=0;
         if(previous) {
             previous_lock=std::unique_lock<std::mutex>(previous->mutex_);
+            previous->require_idle();
             previous->drop_workspace();
             const auto old=previous->kernel_info();
             old_metadata=old.at("metadata_bytes");
@@ -213,6 +220,10 @@ public:
             s["retained_workspace_bytes"]=grouped_ ? grouped_->workspace_bytes() : auxiliary_->workspace_bytes();
             s["tracked_memory_bytes"]=checked_add(s["tracked_memory_bytes"],s["retained_workspace_bytes"]);
         }
+        if(prefix_session_) {
+            s["enpt2_session_bytes"]=prefix_session_->stats.at("workspace_bytes");
+            s["tracked_memory_bytes"]=checked_add(s["tracked_memory_bytes"],s["enpt2_session_bytes"]);
+        }
         s["peak_tracked_memory_bytes"]=std::max(peak_memory_,s["tracked_memory_bytes"]);
         s["hamiltonian_offdiagonal_bytes"]=0;s["exact_product"]=1;
         s["eri_storage_bytes"]=size_t(two_.nbytes());
@@ -227,11 +238,13 @@ public:
     void release_product_workspace() {
         pybind11::gil_scoped_release release;
         std::lock_guard<std::mutex> lock(mutex_);
+        require_idle();
         drop_workspace();
     }
     bool release_optional_hci_tables() {
         pybind11::gil_scoped_release release;
         std::lock_guard<std::mutex> lock(mutex_);
+        require_idle();
         if(!bounds_ || !bounds_->optional_tables() || !bound_bytes())return false;
         bounds_.reset();
         return true;
@@ -248,6 +261,7 @@ public:
         {
             pybind11::gil_scoped_release release;
             std::lock_guard<std::mutex> lock(mutex_);
+            require_idle();
             for(size_t i=0;i<primary_.size();++i)
                 if(!std::isfinite(weights.data()[i]) || weights.data()[i]<0.)
                     throw std::invalid_argument("HCI weights must be finite and nonnegative");
@@ -277,7 +291,7 @@ public:
     }
 private:
     structured::ENPT2 solve_enpt2(const Array &energies,const Array &coefficients,double offset,double eps,
-                                 double tolerance,bool block_screening,const structured::pt2::PrefixSampling *sampling) {
+                                 double tolerance,bool block_screening) {
         if(energies.ndim()!=1 || energies.size()==0 || coefficients.ndim()!=2 ||
            size_t(coefficients.shape(0))!=primary_.size() || coefficients.shape(1)!=energies.size() ||
            !std::isfinite(eps) || eps<0. || !std::isfinite(tolerance) || tolerance<0.)
@@ -288,6 +302,7 @@ private:
         {
             pybind11::gil_scoped_release release;
             std::lock_guard<std::mutex> lock(mutex_);
+            require_idle();
             drop_workspace();
             if(ordered_hci_ && eps>0. && !bounds_)
                 bounds_=std::make_shared<HCITransferBounds>(one_,two_,integrals_,primary_.native->symmetry());
@@ -300,7 +315,7 @@ private:
                 const size_t retained=checked_add(storage,bound_bytes());
                 result=structured::enpt2(primary_,workers_,one_.data(),integrals_,coefficients.data(),energies.data(),
                     energies.size(),offset,eps,tolerance,table,memory_left(memory_limit_,retained,"ENPT2 retained storage"),
-                    staging,block_screening,sampling);
+                    staging,block_screening);
                 const size_t peak=checked_add(retained,result.stats.at("workspace_bytes"));
                 record_peak(peak,"ENPT2 workspace");
                 result.stats["peak_tracked_memory_bytes"]=peak;
@@ -321,7 +336,7 @@ private:
 public:
     pybind11::tuple enpt2(const Array &energies,const Array &coefficients,double offset,double eps,double tolerance,
                          bool block_screening) {
-        const auto result=solve_enpt2(energies,coefficients,offset,eps,tolerance,block_screening,nullptr);
+        const auto result=solve_enpt2(energies,coefficients,offset,eps,tolerance,block_screening);
         Array corrections(energies.size()),minimum(energies.size());
         pybind11::array_t<size_t> positive(energies.size()),contributing(energies.size());
         for(size_t r=0;r<result.roots.size();++r) {
@@ -333,35 +348,94 @@ public:
         }
         return pybind11::make_tuple(corrections,minimum,positive,contributing,result.stats);
     }
-    pybind11::tuple semistochastic_enpt2(const Array &energies,const Array &coefficients,double offset,
-            double eps_coarse,double eps,double tolerance,bool block_screening,size_t samples,int depth,std::uint64_t seed,
-            size_t comb_replicates) {
-        if(!std::isfinite(eps) || eps<0. || eps>eps_coarse || samples<2 ||
-           comb_replicates==1 || comb_replicates>samples ||
-           depth<0 || depth>std::min(primary_.k,structured::pt2::census_depth))
-            throw std::invalid_argument("invalid semistochastic ENPT2 cutoffs, sample count, comb replicas or prefix depth");
-        const structured::pt2::PrefixSampling request{eps,samples,depth,seed,comb_replicates};
-        const auto result=solve_enpt2(energies,coefficients,offset,eps_coarse,tolerance,block_screening,
-                                     eps<eps_coarse ? &request : nullptr);
-        const auto &fine=result.fine_roots.empty() ? result.roots : result.fine_roots;
-        const auto batches=pybind11::ssize_t(result.sampled_prefixes.size());
-        pybind11::array_t<size_t> prefixes(batches);
-        Array coarse(energies.size()),evaluated(energies.size()),minimum(energies.size()),
-              differences({batches,energies.size()});
-        std::copy(result.sampled_prefixes.begin(),result.sampled_prefixes.end(),prefixes.mutable_data());
-        std::copy(result.batch_differences.begin(),result.batch_differences.end(),differences.mutable_data());
-        for(size_t r=0;r<result.roots.size();++r) {
-            coarse.mutable_data()[r]=result.roots[r].energy.total();
-            evaluated.mutable_data()[r]=fine[r].energy.total();
-            minimum.mutable_data()[r]=fine[r].minimum;
+    static pybind11::tuple prefix_result(const std::vector<structured::pt2::Root> &roots,const Stats &stats) {
+        Array correction(roots.size()),minimum(roots.size());
+        pybind11::array_t<size_t> positive(roots.size()),contributing(roots.size());
+        for(size_t r=0;r<roots.size();++r) {
+            correction.mutable_data()[r]=roots[r].energy.total();
+            minimum.mutable_data()[r]=roots[r].minimum;
+            positive.mutable_data()[r]=roots[r].positive;
+            contributing.mutable_data()[r]=roots[r].contributing;
         }
-        if(comb_replicates) {
-            const auto replicas=pybind11::ssize_t(result.comb_estimates.size()/result.roots.size());
-            Array estimates({replicas,energies.size()});
-            std::copy(result.comb_estimates.begin(),result.comb_estimates.end(),estimates.mutable_data());
-            return pybind11::make_tuple(coarse,evaluated,minimum,prefixes,differences,result.stats,estimates);
+        return pybind11::make_tuple(correction,minimum,positive,contributing,stats);
+    }
+    pybind11::tuple prepare_prefix_enpt2(const Array &energies,const Array &coefficients,
+                                        double offset,double tolerance,double eps2_deterministic,const std::vector<std::string> &paths={}) {
+        if(energies.ndim()!=1 || !energies.size() || coefficients.ndim()!=2 ||
+           size_t(coefficients.shape(0))!=primary_.size() || coefficients.shape(1)!=energies.size() ||
+           !std::isfinite(tolerance) || tolerance<0. || !std::isfinite(offset) ||
+           !std::isfinite(eps2_deterministic) || eps2_deterministic<0.)
+            throw std::invalid_argument("invalid ENPT2 prefix eigenpairs, cutoff or tolerance");
+        for(size_t r=0;r<size_t(energies.size());++r)
+            if(!std::isfinite(energies.data()[r]-offset))throw std::invalid_argument("ENPT2 energies must be finite");
+        {
+            pybind11::gil_scoped_release release;
+            std::lock_guard<std::mutex> lock(mutex_);
+            require_idle();drop_workspace();
+            prefix_progress_.begin(0);prefix_progress_.running=false;
+            const auto current=kernel_info();
+            const size_t old_bounds=bound_bytes();
+            const size_t retained=checked_add(checked_add(integral_index_bytes(),diagonal_.capacity()*sizeof(double)),
+                checked_add(old_bounds,checked_add(current.at("metadata_bytes"),current.at("coefficient_bytes"))));
+            const size_t reserved=structured::pt2::PrefixEngine::reservation(primary_,energies.size(),workers_.count());
+            if(eps2_deterministic && !bounds_)bounds_=std::make_shared<HCITransferBounds>(one_,two_,integrals_,primary_.native->symmetry());
+            std::shared_ptr<structured::pt2::PrefixContext> core;
+            structured::enpt2(primary_,workers_,one_.data(),integrals_,coefficients.data(),energies.data(),
+                energies.size(),offset,eps2_deterministic,tolerance,bounds_.get(),
+                memory_left(memory_left(memory_limit_,retained,"ENPT2 retained storage"),reserved,"ENPT2 prefix state"),
+                2*(coefficients.nbytes()+energies.nbytes()),true,&core);
+            const size_t added_bounds=bound_bytes()-old_bounds;
+            core->stats["workspace_bytes"]-=added_bounds;
+            const size_t final_retained=checked_add(retained,added_bounds);
+            auto prepared=std::make_shared<structured::pt2::PrefixEngine>(core,bounds_.get(),eps2_deterministic,
+                memory_left(memory_limit_,final_retained,"ENPT2 prefix retained storage"),reserved,&prefix_progress_,paths);
+            const size_t peak=checked_add(final_retained,prepared->stats.at("workspace_bytes"));
+            record_peak(peak,"ENPT2 prefix workspace");
+            prepared->stats["peak_tracked_memory_bytes"]=peak;
+            prepared->stats["minimum_tracked_memory_bytes"]=checked_add(final_retained,prepared->stats.at("minimum_workspace_bytes"));
+            prefix_session_=std::move(prepared);
         }
-        return pybind11::make_tuple(coarse,evaluated,minimum,prefixes,differences,result.stats);
+        const auto values=prefix_session_->profile();
+        Array profile({pybind11::ssize_t(prefix_session_->paths.size()),energies.size()});
+        std::copy(values.begin(),values.end(),profile.mutable_data());
+        return pybind11::make_tuple(prefix_session_->paths,profile,
+            prefix_result(prefix_session_->deterministic_roots(),prefix_session_->stats));
+    }
+    pybind11::tuple prefix_enpt2_evaluate(const std::vector<size_t> &ids) {
+        std::vector<double> energies;std::vector<structured::pt2::Root> roots;Stats stats;
+        {
+            pybind11::gil_scoped_release release;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(!prefix_session_)throw std::logic_error("ENPT2 prefix session is closed");
+            std::tie(energies,roots)=prefix_session_->evaluate(ids);stats=prefix_session_->stats;
+        }
+        Array values({pybind11::ssize_t(ids.size()),pybind11::ssize_t(roots.size())});
+        std::copy(energies.begin(),energies.end(),values.mutable_data());
+        return pybind11::make_tuple(values,prefix_result(roots,stats));
+    }
+    pybind11::tuple prefix_enpt2_profile(double eps2_deterministic) {
+        std::vector<double> energies;std::vector<structured::pt2::Root> roots;Stats stats;
+        {
+            pybind11::gil_scoped_release release;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(!prefix_session_)throw std::logic_error("ENPT2 prefix session is closed");
+            std::tie(energies,roots)=prefix_session_->deterministic_profile(eps2_deterministic);stats=prefix_session_->stats;
+        }
+        Array values({pybind11::ssize_t(energies.size()/roots.size()),pybind11::ssize_t(roots.size())});
+        std::copy(energies.begin(),energies.end(),values.mutable_data());
+        return pybind11::make_tuple(values,prefix_result(roots,stats));
+    }
+    pybind11::tuple prefix_enpt2_csfs() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!prefix_session_)throw std::logic_error("ENPT2 prefix session is closed");
+        return pybind11::make_tuple(prefix_session_->deterministic_csfs(),prefix_session_->fine_csfs());
+    }
+    Stats prefix_enpt2_progress() {return prefix_progress_.snapshot();}
+    void enable_prefix_enpt2_progress(bool enabled) {prefix_progress_.enabled=enabled;}
+    void close_prefix_enpt2() {
+        pybind11::gil_scoped_release release;
+        std::lock_guard<std::mutex> lock(mutex_);
+        prefix_session_.reset();prefix_progress_.running=false;prefix_progress_.enabled=false;
     }
     pybind11::tuple generator_probe(const Array &x,size_t link_bytes,size_t workspace_bytes,
                                   size_t coefficient_bytes) const {
@@ -384,6 +458,7 @@ public:
         {
             pybind11::gil_scoped_release release;
             std::lock_guard<std::mutex> lock(mutex_);
+            require_idle();
             drop_workspace();
             const size_t working=checked_add(rdm_storage(),one.nbytes());
             const size_t budget=memory_left(memory_limit_,working,"one-particle density matrix");
@@ -419,6 +494,7 @@ public:
         {
             pybind11::gil_scoped_release release;
             std::lock_guard<std::mutex> lock(mutex_);
+            require_idle();
             drop_workspace();
             const size_t k=primary_.k,kk=k*k;
             const size_t working=checked_add(rdm_storage(),kk*sizeof(double));
@@ -446,6 +522,7 @@ public:
             throw std::invalid_argument("incompatible diagonal generation");
         pybind11::gil_scoped_release release;
         std::scoped_lock lock(mutex_,old.mutex_);
+        require_idle(); old.require_idle();
         if(old.diagonal_.empty())return;
         std::vector<double> copy;
         if(!map.size()) {
@@ -465,6 +542,7 @@ public:
         {
             pybind11::gil_scoped_release release;
             std::lock_guard<std::mutex> lock(mutex_);
+            require_idle();
             if(!diagonal_ready_) {
                 const auto coulomb_exchange=structured::coulomb_exchange_tables(integrals_,workers_);
                 diagonal_.resize(n,std::numeric_limits<double>::quiet_NaN());
@@ -504,6 +582,7 @@ public:
         auto start=structured::Clock::now();
         {
             pybind11::gil_scoped_release release;std::lock_guard<std::mutex> lock(mutex_);
+            require_idle();
             const size_t entries=auxiliary_ ? auxiliary_->entries() : grouped_ ? grouped_->entries() :
                 wide_cih_ ? wide_cih_->entries() : direct_->entries();
             const auto current=kernel_info();
@@ -575,12 +654,16 @@ void bind_structured(pybind11::module_ &m) {
            py::arg("block_packed")=false,py::arg("ordered_hci")=false)
         .def("select_hci",&StructuredHamiltonian::select_hci,pybind11::arg("weights"),
              pybind11::arg("eps"),pybind11::arg("complete"),pybind11::arg("stop_growth_fraction")=0.)
-        .def("enpt2",&StructuredHamiltonian::enpt2)
-        .def("semistochastic_enpt2",&StructuredHamiltonian::semistochastic_enpt2,
+        .def("_reference_enpt2",&StructuredHamiltonian::enpt2)
+        .def("prepare_prefix_enpt2",&StructuredHamiltonian::prepare_prefix_enpt2,
              pybind11::arg("energies"),pybind11::arg("coefficients"),pybind11::arg("offset"),
-             pybind11::arg("eps_coarse"),pybind11::arg("eps"),pybind11::arg("tolerance"),
-             pybind11::arg("block_screening"),pybind11::arg("samples"),pybind11::arg("depth"),
-             pybind11::arg("seed"),pybind11::arg("comb_replicates")=0)
+             pybind11::arg("tolerance"),pybind11::arg("eps2_deterministic"),pybind11::arg("paths")=std::vector<std::string>{})
+        .def("prefix_enpt2_evaluate",&StructuredHamiltonian::prefix_enpt2_evaluate)
+        .def("_prefix_enpt2_profile",&StructuredHamiltonian::prefix_enpt2_profile)
+        .def("close_prefix_enpt2",&StructuredHamiltonian::close_prefix_enpt2)
+        .def("prefix_enpt2_csfs",&StructuredHamiltonian::prefix_enpt2_csfs)
+        .def("prefix_enpt2_progress",&StructuredHamiltonian::prefix_enpt2_progress)
+        .def("enable_prefix_enpt2_progress",&StructuredHamiltonian::enable_prefix_enpt2_progress)
         .def("rdm1",&StructuredHamiltonian::rdm1)
         .def("rdm2",&StructuredHamiltonian::rdm2)
         .def("transition_rdm1",&StructuredHamiltonian::transition_rdm1)

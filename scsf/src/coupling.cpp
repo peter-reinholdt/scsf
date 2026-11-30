@@ -354,6 +354,28 @@ static void ranked_spatial_connection(const PairDescriptor &pair,const double *h
     result.term_bound=std::numeric_limits<double>::infinity();
     if (result.generators.capacity()<2) result.generators.reserve(2);
     int k=int(pair.bra.size());
+    if constexpr (std::is_same_v<ERI,structured::SpatialERI>) {
+        if(v.format!=structured::ERIFormat::dense) {
+            // Packed spatial integrals have exact pair-exchange symmetry.
+            // Each pure-double generator receives two equal half-integrals,
+            // except when both multisets repeat. Preserve that arithmetic and
+            // term order while avoiding duplicate lookup/canonicalization.
+            const auto [q,s]=pair.holes;
+            const auto [p,r]=pair.particles;
+            const auto add=[&](int a,int b,int c,int d,double value) {
+                if(value==0.)return;
+                if(std::pair<int,int>(a,b)>std::pair<int,int>(c,d)){std::swap(a,c);std::swap(b,d);}
+                result.generators.push_back({value,a,b,c,d,true});
+            };
+            const double half=0.5*v(p,q,r,s);
+            add(p,q,r,s,(q==s && p==r) ? half : half+half);
+            if(q!=s && p!=r) {
+                const double other=0.5*v(r,q,p,s);
+                add(r,q,p,s,other+other);
+            }
+            return;
+        }
+    }
     spatial_coefficients(pair.holes[0],pair.holes[1],pair.particles[0],pair.particles[1],v,k,
         [&](int q,int s,int p,int r,double coefficient) {
             if (std::pair<int,int>(p,q)>std::pair<int,int>(r,s)) { std::swap(p,r);std::swap(q,s); }
