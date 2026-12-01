@@ -168,7 +168,9 @@ all remain exclusive and cover the external space. Execution can subdivide a
 sampled leaf further while reducing all its children back to the same observation.
 There is no coefficient-probability exponent or user prefix-depth parameter.
 
-The screened deterministic cutoff starts at `eps2_deterministic = 0.01 * eps_variational`.
+The screened deterministic cutoff starts at `eps2_deterministic = 0.01 * eps_variational`,
+or one step finer (`0.01/3 * eps_variational`) for relative targets of `0.002` or tighter,
+including the default; absolute targets start at `0.01`.
 After the pilot, the pilot leaves are also screened at one third, one ninth, ...
 of that cutoff. These probes predict both the cost of a complete deterministic
 pass and the terminal sampling work at each candidate. When a finer cutoff is

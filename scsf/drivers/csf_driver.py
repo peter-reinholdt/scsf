@@ -410,8 +410,10 @@ def run_hci(args, parser, started):
                     seed=args.enpt2_seed, progress=not args.quiet)
             else:
                 checkpoint = args.enpt2_checkpoint
+                from scsf.enpt2_prefix import start_ratio
                 with op.prepare_native_enpt2(energies, vectors, eps_variational=args.eps, seed=args.enpt2_seed,
-                        checkpoint=checkpoint if checkpoint.exists() else None, progress=not args.quiet) as session:
+                        checkpoint=checkpoint if checkpoint.exists() else None, progress=not args.quiet,
+                        _eps2_ratio=start_ratio(args.enpt2_relative_error, args.enpt2_error)) as session:
                     try:
                         correction = session.estimate(relative_error=args.enpt2_relative_error,
                                                       absolute_error=args.enpt2_error)

@@ -519,6 +519,7 @@ class Scratch {
     int target_open_=0;
     std::vector<signed char> fixed_;
     std::vector<size_t> target_ranks_;
+    std::vector<double> diagonals_;
     std::vector<Path> paths_;
     Path source_path_;
     std::vector<SourcePath> source_paths_;
@@ -705,16 +706,10 @@ class Scratch {
     double diagonal(size_t row,size_t rows,const SpinRanks &spin,Counts &stats) {
         prepare_diagonal(stats);
         if(exchange_factors_) {
-            const size_t columns=exchange_weights_.size();
-            const auto *factors=exchange_factors_+target_ranks_[row]*columns;
-            // Independent sums let the compiler vectorize the dot product.
-            std::array<double,4> partial{};
-            size_t column=0;
-            for(;column+partial.size()<=columns;column+=partial.size())
-                for(size_t lane=0;lane<partial.size();++lane)
-                    partial[lane]+=exchange_weights_[column+lane]*factors[column+lane];
-            double value=(partial[0]+partial[1])+(partial[2]+partial[3]);
-            for(;column<columns;++column)value+=exchange_weights_[column]*factors[column];
+            const size_t columns=exchange_weights_.size(),ranks=spin.size();
+            const auto *factors=exchange_factors_+target_ranks_[row];
+            double value=0.;
+            for(size_t column=0;column<columns;++column)value+=exchange_weights_[column]*factors[column*ranks];
             return occupation_energy_+value;
         }
         if(target_open_<2)return occupation_energy_;
@@ -875,10 +870,80 @@ class Scratch {
             }
         }
     }
+    // Whole tile: every diagonal at once (unit stride over ranks
+    // for a complete occupation), then the tile's terms in a plain sum added
+    // once to the compensated root sum. Tiles near the denominator guard or
+    // with nonfinite values return false and take the per-CSF path, which
+    // also produces every diagnostic and error message.
+    bool block_sum(size_t rows,const SpinRanks &spin,Root *roots,Counts &stats) {
+        prepare_diagonal(stats);
+        if(!exchange_factors_ && target_open_>=2)return false;
+        double *h=diagonals_.data();
+        if(exchange_factors_) {
+            const size_t columns=exchange_weights_.size(),ranks=spin.size();
+            std::fill_n(h,rows,0.);
+            if(rows==ranks) {
+                for(size_t column=0;column<columns;++column) {
+                    const double weight=exchange_weights_[column];
+                    const double *factors=exchange_factors_+column*ranks;
+                    for(size_t row=0;row<rows;++row)h[row]+=weight*factors[row];
+                }
+            } else {
+                for(size_t column=0;column<columns;++column) {
+                    const double weight=exchange_weights_[column];
+                    const double *factors=exchange_factors_+column*ranks;
+                    for(size_t row=0;row<rows;++row)h[row]+=weight*factors[target_ranks_[row]];
+                }
+            }
+            for(size_t row=0;row<rows;++row)h[row]+=occupation_energy_;
+        } else std::fill_n(h,rows,occupation_energy_);
+        const size_t root_count=ctx_.roots;
+        const double guard=ctx_.diagonal_guard;
+        const double *t=amplitudes_.data();
+        struct Tile {double sum=0.,minimum=std::numeric_limits<double>::infinity();size_t positive=0,contributing=0;};
+        std::array<Tile,8> local{};
+        if(root_count>local.size())return false;
+        bool safe=true;
+        size_t diagonals=0;
+        for(size_t row=0;row<rows;++row) {
+            const double *a=t+row*root_count;
+            bool any=false;
+            for(size_t r=0;r<root_count;++r) {
+                if(a[r]==0.)continue;
+                any=true;
+                const double d=ctx_.energies[r]-h[row],magnitude=std::abs(d);
+                safe&=magnitude>guard;  // false for NaN as well
+                auto &tile=local[r];
+                tile.minimum=std::min(tile.minimum,magnitude);
+                tile.positive+=d>0.;
+                ++tile.contributing;
+                tile.sum+=(a[r]/d)*a[r];
+            }
+            diagonals+=any;
+        }
+        for(size_t r=0;r<root_count;++r)safe&=std::isfinite(local[r].sum);
+        if(!safe)return false;
+        stats.diagonals+=diagonals;
+        for(size_t r=0;r<root_count;++r) {
+            if(!local[r].contributing)continue;
+            auto &root=roots[r];
+            root.energy.add(local[r].sum);
+            root.minimum=std::min(root.minimum,local[r].minimum);
+            root.positive+=local[r].positive;
+            root.contributing+=local[r].contributing;
+        }
+        return true;
+    }
     template<bool Single>
     void sum_impl(size_t rows,const SpinRanks &spin,Root *roots,Counts &stats) {
         const auto started=timed_ ? Clock::now() : Clock::time_point{};
         const size_t preparation_at_start=stats.diagonal_prepare_ns;
+        {
+            if(block_sum(rows,spin,roots,stats)) {
+                if(timed_)stats.diagonal_apply_ns+=timing_stride*ns(started)-(stats.diagonal_prepare_ns-preparation_at_start);
+                return;
+            }
+        }
         const size_t root_count=Single ? 1 : ctx_.roots;
         const double energy=Single ? ctx_.energies[0] : 0.;
         for(size_t row=0;row<rows;++row) {
@@ -974,7 +1039,7 @@ public:
             size_t occupied_sites,size_t exchange_terms)
         :ctx_(ctx),basis_(*ctx.primary.native),capacity_(capacity),limbs_(limbs),tile_(tile),
          packed_moves_(ctx.primary.k<=Transfer::packed_orbitals),
-         target_(ctx.primary.k),fixed_(ctx.primary.k),target_ranks_(tile),paths_(tile),source_paths_(cached_paths),
+         target_(ctx.primary.k),fixed_(ctx.primary.k),target_ranks_(tile),diagonals_(tile),paths_(tile),source_paths_(cached_paths),
          amplitudes_(tile*ctx.roots),gathered_(block_rows*ctx.roots),intermediate_(block_rows*ctx.roots),
          root_active_(ctx.root_weights.empty() ? 0 : ctx.roots) {
         key_.high.resize(limbs);
@@ -1205,7 +1270,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     lane_bytes=checked_add(lane_bytes,path_bytes);
     lane_bytes=checked_add(lane_bytes,(2*radix_bins+1)*sizeof(size_t));
     if(root_weight_count)lane_bytes=checked_add(lane_bytes,roots);
-    const size_t rank_bytes=checked_add(path_bytes+sizeof(size_t),bytes_for(roots,
+    const size_t rank_bytes=checked_add(path_bytes+sizeof(size_t)+sizeof(double),bytes_for(roots,
         sizeof(double)));
     const size_t move_bytes=k<=Transfer::packed_orbitals ? 0 : sizeof(Transfer);
     const size_t record_bytes=sizeof(Link)+move_bytes;
@@ -1238,6 +1303,8 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
         factors.resize(spin[m]->size()*columns);
         factor_bytes+=factors.size()*sizeof(double);
         const Config singles(m,1);
+        // Stored pair-major (pairs x ranks), so a complete target occupation
+        // forms all its diagonals with unit-stride updates over ranks.
         // In a diagonal exchange, the two generator intervals coincide.
         // Empty sites act as identities and the signs of closed sites
         // cancel. Thus only the relative positions of the open shells matter.
@@ -1245,7 +1312,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
             const Path path(spin[m]->label(singles,rank),m,primary.s,2);
             for(size_t p=1;p<m;++p)
                 for(size_t q=0;q<p;++q)
-                    factors[rank*columns+p*(p-1)/2+q]=0.5+guga_two_body(path,path,q,p,p,q);
+                    factors[(p*(p-1)/2+q)*spin[m]->size()+rank]=0.5+guga_two_body(path,path,q,p,p,q);
         },16,std::min(desired,(available-factor_bytes)/minimum_lane));
     }
     fixed+=factor_bytes;

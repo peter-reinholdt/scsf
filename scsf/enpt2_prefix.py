@@ -12,6 +12,22 @@ from .csf import _integer
 from .enpt2_progress import ProgressPrinter
 
 _EPS2_DETERMINISTIC_RATIO = 0.01
+# Tight relative targets start one ladder step finer. On ozone/aug-cc-pVTZ at
+# 0.002 a single first pass at 0.01/3 beat the 0.01 start plus refinement by
+# 15-19%; on benzene/cc-pVDZ, where 0.01 is optimal, it cost about 6 s (36%).
+_TIGHT_RELATIVE_TARGET = 2e-3
+_TIGHT_START_RATIO = _EPS2_DETERMINISTIC_RATIO/3
+
+
+def start_ratio(relative_error=None, absolute_error=None):
+    """Initial eps2_deterministic/eps_variational for a precision request.
+
+    Absolute targets keep the default: PT2's size, and hence how tight the
+    request is, is unknown before the first pass.
+    """
+    mode, target = _target(relative_error, absolute_error)
+    tight = mode == 'relative' and 0 < target <= _TIGHT_RELATIVE_TARGET
+    return _TIGHT_START_RATIO if tight else _EPS2_DETERMINISTIC_RATIO
 _STRATA = 8
 # Calibrated 2026-12-01 with count-then-split and the adaptive cutoff: 8192
 # leaves beat 2048 on benzene (-14%) and ozone/aug-cc-pVTZ (-6%, 3 seeds);
@@ -128,6 +144,7 @@ class ENPT2Session:
     """
     def __init__(self, op, energies, coefficients, *, seed=0, checkpoint=None,
                  canonical=False, eps_variational=None, progress=False, _eps2_deterministic=None, _paths=None,
+                 _eps2_ratio=None,
                  _leaf_limit=None):
         self._closed = True
         self._op = op
@@ -192,12 +209,14 @@ class ENPT2Session:
                     raise ValueError('ENPT2 checkpoint deterministic threshold mismatch')
             else:
                 self.eps_variational = selection_eps
-                self.eps2_deterministic_ratio = (_EPS2_DETERMINISTIC_RATIO
-                                                 if _eps2_deterministic is None else None)
+                ratio = _EPS2_DETERMINISTIC_RATIO if _eps2_ratio is None else float(_eps2_ratio)
+                if not 0 < ratio < np.inf:
+                    raise ValueError('invalid deterministic threshold ratio')
+                self.eps2_deterministic_ratio = ratio if _eps2_deterministic is None else None
                 if _eps2_deterministic is None:
                     if selection_eps is None:
                         raise ValueError('eps_variational is required when the operator has no HCI threshold metadata')
-                    self.eps2_deterministic = _EPS2_DETERMINISTIC_RATIO*selection_eps
+                    self.eps2_deterministic = ratio*selection_eps
                 else:
                     # Private exact-census/calibration entry; public stochastic
                     # requests always derive their threshold from variational eps.

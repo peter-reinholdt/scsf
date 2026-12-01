@@ -236,7 +236,8 @@ class csf_structured_op:
         from .enpt2_prefix import ENPT2Session
         return ENPT2Session(self, energies, coefficients, **options)
 
-    def prepare_enpt2(self, energies, coefficients, *, eps_variational=None, seed=0, checkpoint=None, progress=False):
+    def prepare_enpt2(self, energies, coefficients, *, eps_variational=None, seed=0, checkpoint=None, progress=False,
+                      _eps2_ratio=None):
         """Prepare cached ENPT2; integrals stay frozen until the session closes.
 
         eps_variational supplies selection provenance for externally loaded
@@ -244,11 +245,14 @@ class csf_structured_op:
         progress=True prints status; a callable receives progress dictionaries
         on the calculation thread. False is silent.
         """
-        return self._prefix_session(energies, coefficients, eps_variational=eps_variational, seed=seed, checkpoint=checkpoint, progress=progress)
+        return self._prefix_session(energies, coefficients, eps_variational=eps_variational, seed=seed,
+                                    checkpoint=checkpoint, progress=progress, _eps2_ratio=_eps2_ratio)
 
-    def prepare_native_enpt2(self, energies, coefficients, *, eps_variational=None, seed=0, checkpoint=None, progress=False):
+    def prepare_native_enpt2(self, energies, coefficients, *, eps_variational=None, seed=0, checkpoint=None,
+                             progress=False, _eps2_ratio=None):
         """Prepare cached ENPT2 with native rows and optional selection provenance."""
-        return self._prefix_session(energies, coefficients, eps_variational=eps_variational, seed=seed, checkpoint=checkpoint, canonical=True, progress=progress)
+        return self._prefix_session(energies, coefficients, eps_variational=eps_variational, seed=seed,
+                                    checkpoint=checkpoint, canonical=True, progress=progress, _eps2_ratio=_eps2_ratio)
 
     def enpt2(self, energies, coefficients, *, eps_variational=None, relative_error=None, absolute_error=None,
               seed=0, progress=False, _canonical=False):
@@ -266,10 +270,11 @@ class csf_structured_op:
         counters; a callable receives progress dictionaries without changing
         the sampling plan.
         """
-        from .enpt2_prefix import _target
+        from .enpt2_prefix import _target, start_ratio
         mode, target = _target(relative_error, absolute_error)
         with self._prefix_session(energies, coefficients, seed=seed, canonical=_canonical,
                                   _eps2_deterministic=0. if target == 0 else None,
+                                  _eps2_ratio=start_ratio(relative_error, absolute_error),
                                   eps_variational=eps_variational, progress=progress) as session:
             return session.estimate(**{mode+'_error': target})
 

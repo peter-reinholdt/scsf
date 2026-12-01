@@ -313,7 +313,8 @@ def test_hci_records_threshold_and_public_native_apis_infer_it():
         op.select_hci(np.zeros(op.shape[0]), eps)
         result = op.enpt2(e, c)
         assert result.stats['eps_variational'] == eps
-        assert result.stats['eps2_deterministic'] == .01*eps
+        # The default 0.002 target is tight: the first pass starts at 0.01/3.
+        assert result.stats['eps2_deterministic'] == pytest.approx(.01/3*eps, rel=1e-15)
         replay = op.native_enpt2(e, op.to_native_order(c))
         np.testing.assert_array_equal(result.corrections, replay.corrections)
 
@@ -539,3 +540,16 @@ def test_absolute_target_api_cli_and_checkpoint(tmp_path, capsys):
                   ['--enpt2-error', '1e-6', '--enpt2-deterministic', '1e-5']):
         with pytest.raises(SystemExit):
             csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--nthreads', '2']+extra)
+
+
+def test_start_ratio_follows_the_precision_request():
+    from scsf.enpt2_prefix import start_ratio
+    assert start_ratio() == pytest.approx(.01/3)
+    assert start_ratio(relative_error=2e-3) == pytest.approx(.01/3)
+    assert start_ratio(relative_error=5e-4) == pytest.approx(.01/3)
+    assert start_ratio(relative_error=5e-3) == .01
+    assert start_ratio(relative_error=0) == .01
+    assert start_ratio(absolute_error=1e-5) == .01
+    op, e, c, _, _ = case()
+    loose = op.enpt2(e, c, eps_variational=1e-3, relative_error=.01)
+    assert loose.stats['eps2_deterministic'] == pytest.approx(1e-5) and loose.stats['eps2_deterministic_ratio'] == .01
