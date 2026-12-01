@@ -25,7 +25,7 @@ Install `.[molecule]` for XYZ/PySCF inputs and `.[profile]` for benchmark tools.
 ```sh
 python -m scsf --integrals scsf/test/data/lih_sto3g.npz
 python -m scsf --xyz examples/water.xyz --basis cc-pvdz --ncore 1 --reference 2222
-python -m scsf --xyz examples/water.xyz --basis sto-3g --point-group --target-irrep A1
+python -m scsf --xyz examples/water.xyz --basis sto-3g --target-irrep A1
 python -m scsf --integrals scsf/test/data/lih_sto3g.npz --natorb sci
 python -m scsf --xyz examples/water.xyz --basis sto-3g --ncore 1 --natorb ccsd
 python -m scsf --integrals scsf/test/data/lih_sto3g.npz --kernel cih --selection-unit configuration
@@ -40,8 +40,9 @@ count and converging all requested roots in the enlarged space. Set
 `--stop-growth-fraction 0` for strict selection through a zero-addition step.
 The driver right-pads `--reference` with zeros to fill the active orbital space.
 
-Use `--point-group` to enable real orbital irreps for XYZ input. Supply a
-subgroup such as `--point-group C2v` to choose it explicitly. The supported
+XYZ input uses real orbital irreps of the largest supported point group by
+default. Supply a subgroup such as `--point-group C2v` to choose it
+explicitly, or `--no-point-group` to disable symmetry. The supported
 groups are `D2h` and its subgroups. Use `--target-irrep A1` (or the subgroup's
 numeric irrep code) to restrict the CI. The default seed is chosen in that
 sector, and an explicit reference must belong to it. A labeled calculation
@@ -82,24 +83,26 @@ final phase table by default. Use `--quiet` for summaries and the table, or
 `--sci-stats` for detailed counters. The energy driver also supports an exact
 leading-block preconditioner and Jacobi–Davidson corrections.
 
-Use `--enpt2` to compute a state-specific Epstein–Nesbet correction after
-the final Davidson solve. The default cutoff of zero includes every nonzero
-CSF coupling. At a positive `--enpt2-eps`, ENPT2 screens occupation pairs and
-includes all signed contributions within each admitted pair. Use
-`--enpt2-screening strict` to apply the cutoff to each CSF-pair contribution.
-Tighten the cutoff on the same reference to assess convergence. The driver reports the
-variational energy, correction, corrected total and denominator diagnostics
-for every root. `--enpt2-denominator-tol` controls the absolute denominator
-at or below which a nonzero external coupling raises an error. Its default
-is `1e-10` hartree.
-
-Add a coarse cutoff to enable semistochastic ENPT2. For example, use
-`--enpt2 --enpt2-eps 1e-7 --enpt2-eps-coarse 1e-4 --enpt2-sample-batches 64 --enpt2-seed 11`.
-The driver computes the coarse correction exactly and estimates the
-fine-minus-coarse correction from a uniform sample of external occupation
-prefixes. It reports the sampling standard error for every root. Use
-`--enpt2-prefix-depth` to adjust the partition. The default fixes up to six
-sites, and a deeper partition gives more, smaller batches.
+ENPT2 uses stratified sampling of exclusive, adaptive occupation prefixes and
+caches complete zero-cutoff contributions. Use `--enpt2` after the final Davidson
+solve. The only accuracy control is `--enpt2-relative-error` (default `0.002`),
+which requests an estimated one-sigma error relative to the PT2 correction for
+every root. Set it to zero for exact PT2. `--enpt2-seed` controls reproducibility;
+`--enpt2-checkpoint path.npz` saves progress and resumes a compatible calculation.
+For a fixed-cutoff estimate without sampling, `--enpt2-deterministic EPS2`
+(implies `--enpt2`) runs only the screened deterministic pass: couplings whose
+bound falls below `EPS2` hartree are dropped for whole occupation pairs. A
+positive `EPS2` is biased and reports `precision_status=screened` with zero
+standard error; `EPS2=0` is exact. It excludes `--enpt2-relative-error` and
+`--enpt2-checkpoint`. The Python equivalents are `op.deterministic_enpt2(energies,
+vectors, eps2)` and `native_deterministic_enpt2`.
+The driver reports corrections, standard errors and a precision status. During
+ENPT2 it prints numbered steps (deterministic pass, pilot, threshold choice with
+predicted times, sampling), a running `PT2 ≈ value ± error` estimate after each
+sampling batch, and a heartbeat whose interval grows from 10 s to at most one
+minute. The result line separates the deterministic part from the sampled
+remainder and compares the achieved relative error with the target. `--quiet`
+suppresses these updates.
 
 ## Python API
 
@@ -122,39 +125,102 @@ y = op.matvec(np.ones(len(wfn)))
 The driver remaps the previous Davidson vectors when selected rows move.
 [HCI example](examples/hci.py).
 
-`op.enpt2(energies, coefficients)` uses submitted CSF order.
-`op.native_enpt2(energies, coefficients)` uses occupation-block order.
-Pass total variational energies including `ecore` and the matching signed,
-normalized Ritz vectors. Both methods accept keyword arguments `eps` and
-`denominator_tol` and return an `ENPT2Result` with one correction per root
-and native timing and memory statistics. The default `screening='block'`
-screens occupation pairs and sums all signed contributions within each
-admitted pair. Use `screening='strict'` for per-CSF screening. Compare cutoff sweeps when choosing an `eps` for block
-screening. ENPT2 uses the same `max_mem` budget as the operator and works
-within the supplied active orbital space.
+```python
+result = op.enpt2(energies, coefficients, eps_variational=1e-3, relative_error=2e-3, seed=11)
+print(result.corrections, result.standard_errors, result.precision_status)
+exact = op.enpt2(energies, coefficients, relative_error=0)
+```
 
-Use `op.semistochastic_enpt2(energies, coefficients, eps=..., eps_coarse=...)`
-with submitted CSF rows or `op.native_semistochastic_enpt2(...)` with native
-rows. `eps` is the fine cutoff and must be at most `eps_coarse`. Both methods
-also accept `sample_batches`, `prefix_depth`, `seed`, `denominator_tol` and
-`screening`. The default draws up to 64 distinct prefixes using seed zero. Equal
-cutoffs or a sample covering the whole population give an exact result with
-zero sampling uncertainty.
+`enpt2` accepts public CSF rows; `native_enpt2` accepts native occupation-block
+rows. Pass total variational energies including `ecore` and matching signed,
+normalized Ritz vectors. `ENPT2Result` contains per-root corrections, corrected
+energies, covariance, relative standard errors, evaluated denominator diagnostics
+and timing/memory statistics. ENPT2 uses the operator's `max_mem` budget and
+supports dense, packed and symmetry-blocked integrals. A nonzero amplitude with
+an absolute denominator at or below `1e-10` hartree raises an error.
 
-Set `comb_replicates=8` (CLI `--enpt2-comb-replicates 8`) to try hybrid comb
-sampling. `sample_batches` budgets requests across an exact pilot and the
-independent production combs. Repeated requests reuse the same fine prefix
-correction. `comb_estimates` holds one estimate of the full fine-minus-coarse
-correction per production comb. The reported standard errors use variation
-across these independent combs.
+Pass `progress=True` to any of the ENPT2 entry points for flushed stage messages
+and a heartbeat. Alternatively pass a callable receiving progress dictionaries on
+the calculation thread. A diagnostic pilot estimate is labelled as such. Batch
+events carry `partial_corrections` and `partial_standard_errors` once every
+stratum has at least two completed leaves: planned samples are evaluated in a
+seeded random order (independent of the sampling RNG), so the completed leaves
+form a stratified random sample and the running estimate ends at the final
+result. Reporting does not change the selected sample or the precision decision.
+Callbacks run at stage/batch barriers; the built-in heartbeat polls read-only
+native counters in a background thread.
 
-`SemistochasticENPT2Result` contains the estimated corrections, the exact
-coarse corrections, the per-root `standard_errors` in hartree and the
-cross-root `covariance` in hartree squared. `batch_differences` contains the
-paired differences in the order of `sampled_prefixes`. The fine-cutoff
-denominator diagnostic covers the evaluated prefixes. The standard errors
-quantify prefix sampling at the specified cutoffs. Use a separate cutoff
-sweep to assess screening error.
+Results expose `prefix_paths`, `external_csfs_per_leaf` and
+`deterministic_external_csfs_per_leaf`. These count unique external CSFs visited
+in each exclusive leaf, once for all roots, including zero-amplitude candidates.
+The deterministic pass visits only screened candidates. Fine counts are exact
+after evaluating a leaf and `-1` for unknown leaves; they are not predictions of
+the entire formal Hilbert space. `session.external_csfs_per_leaf` returns the
+current counts. Checkpoints retain available counts; old caches without counts
+remain unknown until evaluated again.
+
+The planner starts from the root occupation prefix and splits expensive regions
+using bounded structural probes. The resulting leaves can have different depths;
+all remain exclusive and cover the external space. Execution can subdivide a
+sampled leaf further while reducing all its children back to the same observation.
+There is no coefficient-probability exponent or user prefix-depth parameter.
+
+The screened deterministic cutoff starts at `eps2_deterministic = 0.01 * eps_variational`.
+After the pilot, the pilot leaves are also screened at one third, one ninth, ...
+of that cutoff. These probes predict both the cost of a complete deterministic
+pass and the terminal sampling work at each candidate. When a finer cutoff is
+predicted to lower the remaining time, the deterministic baseline is recomputed
+once at that cutoff before the terminal draw; the strata and pilot are retained.
+Large basis sets typically refine (ozone/aug-cc-pVTZ: 1e-5 to 3.3e-6), while
+small systems keep the initial cutoff. Results record `eps2_deterministic_initial`,
+`cutoff_refinements` and the probed candidates; checkpoints store the refined cutoff. The driver supplies the final HCI `--eps`
+automatically. Python operators retain their last successful `select_hci`
+threshold; for a loaded or manually constructed selected space, pass
+`eps_variational` explicitly. An unknown threshold is not replaced by an absolute
+default. A zero variational threshold gives an exact deterministic pass, and an
+explicit `relative_error=0` request bypasses screening without requiring selection
+metadata. The actual thresholds and ratio are recorded in result statistics.
+The ratio was selected for the default precision using
+[water, ozone, benzene and two-root N2 tests](benchmarks/records/deterministic-ratio/README.md).
+
+A bounded pilot chooses a fixed terminal stratified sample or exact census.
+The production draw is fresh. `target_met` means every root's **estimated**
+`sigma_PT2 / abs(E_PT2)` meets the request; it does not bound the actual error.
+`precision_miss` and `unresolved_zero_variance` are explicit outcomes, with no
+redraw-until-success loop. `complete` means exact population exhaustion and zero
+sampling uncertainty, including for an exactly zero correction. Tight targets
+can legitimately favor a census. Internal policies remain subject to the
+[calibration plan](plans/stratified-cached-prefix-enpt2-production-plan.md).
+
+To reuse exact block energies or resume an interrupted experiment:
+
+```python
+with op.prepare_enpt2(energies, coefficients, eps_variational=1e-3, seed=11) as session:
+    try:
+        result = session.estimate(relative_error=2e-3)
+    finally:
+        session.save_checkpoint('pt2.npz')
+
+with op.prepare_enpt2(energies, coefficients, checkpoint='pt2.npz') as session:
+    result = session.estimate(relative_error=2e-3)
+```
+
+`prepare_native_enpt2` accepts native coefficient rows. Live sessions reserve the
+operator workspace; close them before products, density calculations or basis
+growth. Eigenpairs are copied; integral arrays must remain unchanged. Checkpoints
+validate physical inputs and variational-threshold provenance, retain the frozen leaf population and selected terminal
+sample, and allow different execution resources. Interrupted calls publish no
+partial estimate and resume with their original target. Successive estimates
+share a cache and must not be averaged as independent measurements.
+
+Prefix checkpoints written before the cutoff rename can still be resumed: their
+stored absolute cutoff and frozen experiment are preserved. If their variational
+threshold is known, its actual stored ratio is recorded; it is not silently
+replaced by the new default. Saving upgrades the checkpoint to the current schema.
+
+The experimental source/owner/comb samplers, legacy uniform sampler and their
+cutoff/sample-count/depth options have been retired. Historical experiments and
+negative results remain under `benchmarks/records/stage5` and `stage6`.
 
 Use `op.native_rdm1(c)` and `op.native_rdm2(c)` for spin-summed density
 matrices. For transition densities, use `op.native_transition_rdm1(bra, ket)`

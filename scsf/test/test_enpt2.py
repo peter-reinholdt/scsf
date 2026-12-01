@@ -275,7 +275,7 @@ def test_cli_enpt2_runs_only_on_the_final_basis(natural, quiet, monkeypatch, cap
     assert options['relative_error'] == .01
     assert options['eps_variational'] == .05
     assert options['progress'] == (not quiet)
-    assert ('ENPT2 preparing:' in output) == (not quiet)
+    assert ('ENPT2 | Step 1: deterministic pass' in output) == (not quiet)
     assert 'fine external CSFs visited=' in output
     assert result.stats['eps2_deterministic'] == pytest.approx(.0005)
     assert result.precision_status in ('complete', 'target_met', 'precision_miss', 'unresolved_zero_variance')
@@ -283,3 +283,59 @@ def test_cli_enpt2_runs_only_on_the_final_basis(natural, quiet, monkeypatch, cap
     assert f'root=0 energy={result.variational_energies[0]:.12f}' in output
     assert f'root=0 enpt2={result.corrections[0]:.12f} corrected_energy={result.corrected_energies[0]:.12f}' in output
     assert 'Epstein–Nesbet PT2' in output
+
+
+@pytest.mark.parametrize('eps2', [0., 1e-4, 5e-3])
+def test_fixed_cutoff_deterministic_enpt2_matches_screened_reference(eps2):
+    ham = random_hamiltonian(8, seed=71)
+    labels = list(basis(8, 8, 0))[::5]
+    c = np.random.default_rng(4).normal(size=len(labels)); c /= np.linalg.norm(c)
+    op = scsf.csf_structured_op(ham, basis(8, 8, 0, labels), nthreads=2)
+    reference = op._reference_enpt2(-80., c, eps=eps2).corrections
+    result = op.deterministic_enpt2(-80., c, eps2)
+    np.testing.assert_allclose(result.corrections, reference, atol=1e-12)
+    np.testing.assert_array_equal(result.standard_errors, [0.])
+    assert result.precision_status == ('complete' if eps2 == 0 else 'screened')
+    assert result.deterministically_complete == (eps2 == 0)
+    assert result.estimator_design == 'deterministic-screened-prefix'
+    assert result.stats['eps2_deterministic'] == eps2 and result.stats['terminal_sample_prefixes'] == 0
+    np.testing.assert_allclose(result.corrected_energies, -80.+reference, atol=1e-12)
+    native = op.native_deterministic_enpt2(-80., op.to_native_order(c[:, None]), eps2)
+    np.testing.assert_allclose(native.corrections, reference, atol=1e-12)
+    for bad in (-1., np.inf, np.nan):
+        with pytest.raises(ValueError, match='eps2'):
+            op.deterministic_enpt2(-80., c, bad)
+    assert np.isfinite(op.matvec(c)).all()  # no live session left behind
+
+
+def test_cli_fixed_cutoff_deterministic_enpt2(monkeypatch, capsys):
+    original = scsf.csf_structured_op.native_deterministic_enpt2
+    seen = []
+
+    def capture(op, energies, vectors, eps2, **options):
+        result = original(op, energies, vectors, eps2, **options)
+        seen.append((op, energies, vectors, eps2, result))
+        return result
+
+    monkeypatch.setattr(scsf.csf_structured_op, 'native_deterministic_enpt2', capture)
+    monkeypatch.setattr(scsf.csf_structured_op, 'native_enpt2',
+                        lambda *a, **k: pytest.fail('the stochastic estimator must not run'))
+    csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--eps', '.05',
+                     '--enpt2-deterministic', '1e-4', '--nthreads', '2', '--quiet'])
+    output = capsys.readouterr().out
+    (op, energies, vectors, eps2, result), = seen
+    assert eps2 == 1e-4 and result.precision_status == 'screened'
+    assert f'root=0 enpt2={result.corrections[0]:.12f}' in output
+    assert 'precision_status=screened' in output
+    assert 'ENPT2 deterministic only (screened, no stochastic correction), eps2_deterministic=0.0001' in output
+    assert 'screened external CSFs visited=' in output and 'cached prefixes=' not in output
+
+
+@pytest.mark.parametrize('extra', [['--enpt2-relative-error', '.01'], ['--enpt2-checkpoint', 'x.npz'],
+                                   ['--enpt2-deterministic', '-1'], ['--enpt2-deterministic', 'nan']])
+def test_cli_fixed_cutoff_rejects_stochastic_controls(extra):
+    argv = ['--integrals', 'scsf/test/data/lih_sto3g.npz', '--nthreads', '2']
+    if extra[0] != '--enpt2-deterministic':
+        argv += ['--enpt2-deterministic', '1e-4']
+    with pytest.raises(SystemExit):
+        csf_driver.main(argv+extra)

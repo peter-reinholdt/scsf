@@ -676,13 +676,13 @@ class Scratch {
                 }
                 if(n==1)open_shells_.push_back(p);
             });
-            const auto *exchange=ctx_.coulomb_exchange.data()+k*k;
-            for(size_t p=1;p<open_shells_.size();++p) {
-                const size_t i=open_shells_[p];
-                for(size_t q=0;q<p;++q) {
-                    const size_t j=open_shells_[q];
-                    exchange_weights_.push_back(0.5*exchange[i*k+j]+0.5*exchange[j*k+i]);
-                }
+            const auto *exchange=ctx_.occupation_terms.data()+k*k+k;
+            const size_t open=open_shells_.size();
+            exchange_weights_.resize(open ? open*(open-1)/2 : 0);
+            double *weight=exchange_weights_.data();
+            for(size_t p=1;p<open;++p) {
+                const auto *row=exchange+size_t(open_shells_[p])*k;
+                for(size_t q=0;q<p;++q)*weight++=row[open_shells_[q]];
             }
         }
         diagonal_ready_=true;
@@ -1040,7 +1040,10 @@ public:
         try {
             accepted_transfers(digits,depth,seen,stats.visits,stats.screened,
                 [&](size_t id,const Primary::Group &group,const Transfer &move) {
-                    candidate_=group.block->key;
+                    // Copy limbs in place; the candidate's storage is preallocated.
+                    const auto &source=group.block->key;
+                    candidate_.first=source.first;
+                    std::copy(source.high.begin(),source.high.end(),candidate_.high.begin());
                     candidate_.transfer(move.holes,move.particles,move.order);
                     const auto &spin=ctx_.spin[candidate_.singles()];
                     if(spin && spin->size())append(id,move);
@@ -1123,7 +1126,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     const auto &basis=*primary.native;
     const size_t open=basis.maximum_open()+1;
     const size_t matrix_bytes=bytes_for(k,bytes_for(k,sizeof(double)));
-    size_t fixed=checked_add(staging_bytes,checked_add(bytes_for(3,matrix_bytes),bytes_for(k,sizeof(double))));
+    size_t fixed=checked_add(staging_bytes,checked_add(bytes_for(4,matrix_bytes),bytes_for(k,sizeof(double))));
     fixed=checked_add(fixed,checked_add(bytes_for(groups,sizeof(double)),
         bytes_for(k,sizeof(int)+sizeof(std::array<size_t,3>))));
     fixed=checked_add(fixed,bytes_for(open,sizeof(std::unique_ptr<SpinRanks>)));
@@ -1371,8 +1374,9 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     auto tables=coulomb_exchange_tables(eri,workers);
     // The occupation-only part is h' n + n^T M n / 2. For distinct
     // orbitals M=J-K/2. Its exchange contribution for two open shells is
-    // restored by the +1/2 in the angular factors above.
-    std::vector<double> occupation_terms(k*k+k);
+    // restored by the +1/2 in the angular factors above. A trailing k x k
+    // block holds the symmetrized exchange (K_pq+K_qp)/2 used per open pair.
+    std::vector<double> occupation_terms(2*k*k+k);
     double largest_one=0.,largest_two=0.;
     for(double value:tables)largest_two=std::max(largest_two,std::abs(value));
     for(size_t p=0;p<k;++p) {
@@ -1386,6 +1390,8 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
                 -0.25*tables[k*k+pq]-0.25*tables[k*k+qp];
         }
     }
+    for(size_t p=0;p<k;++p)for(size_t q=0;q<k;++q)
+        occupation_terms[k*k+k+p*k+q]=0.5*tables[k*k+p*k+q]+0.5*tables[k*k+q*k+p];
     const double n=primary.n;
     const double diagonal_guard=tolerance+32*std::numeric_limits<double>::epsilon()*(n+4)*
         (1+n*(largest_one+n*largest_two));

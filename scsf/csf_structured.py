@@ -280,6 +280,25 @@ class csf_structured_op:
                                   eps_variational=eps_variational, progress=progress) as session:
             return session.estimate(relative_error=relative_error)
 
+    def deterministic_enpt2(self, energies, coefficients, eps2, *, progress=False, _canonical=False):
+        """Screened ENPT2 from one deterministic pass at a fixed cutoff, without sampling.
+
+        Couplings whose bound |H_ai c_i| falls below eps2 (hartree) are dropped
+        for whole occupation pairs, as in the deterministic part of enpt2(). A
+        positive eps2 therefore gives a biased correction with zero reported
+        standard error and precision_status 'screened'; eps2=0 is exact PT2.
+        """
+        eps2 = float(eps2)
+        if not np.isfinite(eps2) or eps2 < 0:
+            raise ValueError('eps2 must be finite and nonnegative')
+        with self._prefix_session(energies, coefficients, canonical=_canonical,
+                                  _eps2_deterministic=eps2, progress=progress) as session:
+            return session.screened_result()
+
+    def native_deterministic_enpt2(self, energies, coefficients, eps2, *, progress=False):
+        """Fixed-cutoff screened ENPT2 with coefficient rows in native block order."""
+        return self.deterministic_enpt2(energies, coefficients, eps2, progress=progress, _canonical=True)
+
     def select_hci(self, weights, eps, *, selection_unit='csf', stop_growth_fraction=0.):
         """Grow with strict HCI using absolute native-row weights.
 

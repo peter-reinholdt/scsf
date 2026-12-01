@@ -164,6 +164,44 @@ struct Block {
     }
 };
 
+// Open-addressing occupation directory: (hash, block id) pairs with linear
+// probing at load factor <= 1/2. Lookups of absent keys, which dominate
+// ENPT2 and HCI generation, usually touch one cache line instead of walking a
+// node chain. Full-key equality is always checked by the caller.
+class OccupationDirectory {
+    struct Slot {size_t hash=0,id=no_row;};
+    std::vector<Slot> slots_;
+    size_t count_=0;
+    void place(size_t hash,size_t id) {
+        const size_t mask=slots_.size()-1;
+        size_t i=hash&mask;
+        while(slots_[i].id!=no_row)i=(i+1)&mask;
+        slots_[i]={hash,id};
+    }
+public:
+    void insert(size_t hash,size_t id) {
+        if(2*(count_+1)>slots_.size()) {
+            std::vector<Slot> old(std::max<size_t>(16,2*slots_.size()));
+            old.swap(slots_);
+            for(const auto &slot:old)if(slot.id!=no_row)place(slot.hash,slot.id);
+        }
+        place(hash,id);
+        ++count_;
+    }
+    template<class Equal>
+    size_t find(size_t hash,Equal equal) const {
+        if(slots_.empty())return no_row;
+        const size_t mask=slots_.size()-1;
+        for(size_t i=hash&mask;;i=(i+1)&mask) {
+            const auto &slot=slots_[i];
+            if(slot.id==no_row)return no_row;
+            if(slot.hash==hash && equal(slot.id))return slot.id;
+        }
+    }
+    size_t size() const {return count_;}
+    size_t bytes() const {return slots_.capacity()*sizeof(Slot);}
+};
+
 class Basis {
 public:
     using Additions=std::map<Config,std::vector<size_t>>;
@@ -174,7 +212,7 @@ private:
     size_t size_=0, generation_=0;
     std::vector<std::shared_ptr<const SpinRanks>> spins_;
     std::vector<Block> blocks_;
-    std::unordered_multimap<size_t,size_t> directory_;
+    OccupationDirectory directory_;
     std::vector<size_t> public_rows_;
     static int max_open(int k,int n,int s) {
         if (k<0 || k>std::numeric_limits<int>::max()/2 || n<0 || n>2*k ||
@@ -196,7 +234,7 @@ private:
         if(target_irrep_>=0 && irrep!=unsigned(target_irrep_))
             throw std::invalid_argument("configuration lies outside the target irrep");
         const auto id=blocks_.size();
-        directory_.emplace(key.hash(),id);
+        directory_.insert(key.hash(),id);
         blocks_.emplace_back(std::move(key),open,spin(open).size());
         blocks_.back().irrep=irrep;
         return id;
@@ -272,9 +310,7 @@ public:
     const auto &public_rows() const { return public_rows_; }
     size_t find(const Occupation &key) const { return find(key,key.hash()); }
     size_t find(const Occupation &key,size_t hash) const {
-        auto [first,last]=directory_.equal_range(hash);
-        for (;first!=last;++first) if (blocks_[first->second].key==key) return first->second;
-        return no_row;
+        return directory_.find(hash,[&](size_t id) {return blocks_[id].key==key;});
     }
     std::string native_label(size_t row) const {
         if (row>=size_) throw std::out_of_range("native CSF row exceeds basis");
@@ -345,8 +381,7 @@ public:
             complete+=block.complete();
         }
         for (const auto &spin:spins_) if (spin) spin_bytes+=sizeof(SpinRanks)+spin->bytes();
-        const size_t directory_bytes=directory_.bucket_count()*sizeof(void *)+
-            directory_.size()*(sizeof(std::pair<const size_t,size_t>)+2*sizeof(void *));
+        const size_t directory_bytes=directory_.bytes();
         size_t sectors=0,mask=0;
         for(const auto &block:blocks_)mask|=size_t(1)<<block.irrep;
         for(;mask;mask&=mask-1)++sectors;

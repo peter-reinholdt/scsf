@@ -108,8 +108,11 @@ def build_parser():
     davidson = parser.add_argument_group('Davidson solver')
     perturbation = parser.add_argument_group('Epstein–Nesbet perturbation theory')
     perturbation.add_argument('--enpt2', action='store_true', help='compute ENPT2 after the final Davidson solve')
-    perturbation.add_argument('--enpt2-relative-error', type=float, default=2e-3,
+    perturbation.add_argument('--enpt2-relative-error', type=float,
                               help='relative one-sigma target for every PT2 root; 0 requests exact PT2 (default: 0.002)')
+    perturbation.add_argument('--enpt2-deterministic', type=float, metavar='EPS2',
+                              help='screened deterministic ENPT2 only, dropping couplings below EPS2 hartree; '
+                                   'no stochastic correction, so EPS2>0 is biased and 0 is exact (implies --enpt2)')
     perturbation.add_argument('--enpt2-seed', type=int, default=0, help='sampling seed (default: 0)')
     perturbation.add_argument('--enpt2-checkpoint', type=Path,
                               help='save a prefix checkpoint here and resume it when present')
@@ -172,7 +175,16 @@ def configure_driver(args, parser):
         parser.error('--stop-growth-fraction must be in [0, 1]')
     if min(args.davidson_block_size, args.davidson_jd_iterations) < 0:
         parser.error('Davidson block size and JD iterations must be nonnegative')
-    if not np.isfinite(args.enpt2_relative_error) or args.enpt2_relative_error < 0:
+    if args.enpt2_deterministic is not None:
+        if not np.isfinite(args.enpt2_deterministic) or args.enpt2_deterministic < 0:
+            parser.error('--enpt2-deterministic must be finite and nonnegative')
+        if args.enpt2_relative_error is not None or args.enpt2_checkpoint is not None:
+            parser.error('--enpt2-deterministic has no stochastic part; it excludes '
+                         '--enpt2-relative-error and --enpt2-checkpoint')
+        args.enpt2 = True
+    elif args.enpt2_relative_error is None:
+        args.enpt2_relative_error = 2e-3
+    if args.enpt2_relative_error is not None and (not np.isfinite(args.enpt2_relative_error) or args.enpt2_relative_error < 0):
         parser.error('--enpt2-relative-error must be finite and nonnegative')
     if not 0 <= args.enpt2_seed < 2**64:
         parser.error('--enpt2-seed must fit an unsigned 64-bit integer')
@@ -377,7 +389,10 @@ def run_hci(args, parser, started):
     if args.enpt2:
         start = perf_counter()
         try:
-            if args.enpt2_checkpoint is None:
+            if args.enpt2_deterministic is not None:
+                correction = op.native_deterministic_enpt2(energies, vectors, args.enpt2_deterministic,
+                                                           progress=not args.quiet)
+            elif args.enpt2_checkpoint is None:
                 correction = op.native_enpt2(energies, vectors,
                     eps_variational=args.eps, relative_error=args.enpt2_relative_error, seed=args.enpt2_seed, progress=not args.quiet)
             else:
@@ -397,11 +412,18 @@ def run_hci(args, parser, started):
                   f'precision_status={correction.precision_status}')
         peak = correction.stats['peak_tracked_memory_bytes']
         peak_memory = max(peak_memory, peak)
-        print(f'ENPT2 relative target={args.enpt2_relative_error:g}, '
-              f'eps2_deterministic={correction.stats["eps2_deterministic"]:g}, '
-              f'fine external CSFs visited={correction.stats.get("fine_external_csfs", 0):,}, '
-              f'cached prefixes={correction.stats["cached_prefixes"]}/{correction.stats["prefix_population"]}, '
-              f'precision_status={correction.precision_status}, tracked peak memory {peak/1024**2:.2f} MiB')
+        stats = correction.stats
+        if args.enpt2_deterministic is not None:
+            work = (f'ENPT2 deterministic only (screened, no stochastic correction), '
+                    f'eps2_deterministic={stats["eps2_deterministic"]:g}, '
+                    f'screened external CSFs visited={stats.get("deterministic_external_csfs", 0):,}, '
+                    f'leaves={stats["prefix_population"]}, ')
+        else:
+            work = (f'ENPT2 relative target={args.enpt2_relative_error:g}, '
+                    f'eps2_deterministic={stats["eps2_deterministic"]:g}, '
+                    f'fine external CSFs visited={stats.get("fine_external_csfs", 0):,}, '
+                    f'cached prefixes={stats["cached_prefixes"]}/{stats["prefix_population"]}, ')
+        print(f'{work}precision_status={correction.precision_status}, tracked peak memory {peak/1024**2:.2f} MiB')
         if args.sci_stats:
             print(f'enpt2_stats {correction.stats}')
     wall = perf_counter()-started

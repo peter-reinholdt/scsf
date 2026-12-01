@@ -49,7 +49,8 @@ def test_sparse_frontier_is_prefix_free_and_hardware_independent():
         op = scsf.csf_structured_op(ham, basis(7, 6, 0, labels), nthreads=threads)
         with op.prepare_enpt2(-80., c, eps_variational=1e-3) as session:
             paths = session._paths
-            assert 1 < len(paths) <= 2048
+            assert 1 < len(paths) <= 8192
+            assert session.stats['frontier_leaf_limit'] == 8192
             assert len(set(map(len, paths))) > 1
             assert all(not b.startswith(a) for i, a in enumerate(paths) for b in paths[i+1:])
             assert session.stats['census_transfer_visits'] <= 32768
@@ -445,7 +446,7 @@ def test_adaptive_cutoff_refinement_rebaselines_and_checkpoints(tmp_path, monkey
     exact = op._reference_enpt2(-80., c).corrections
     # Force the probe decision: make sampling dominate every pass cost.
     monkeypatch.setattr(scsf.ENPT2Session, '_sampling_seconds',
-                        lambda self, selected, counts: 1e6*float(np.sum(counts)))
+                        lambda self, populations, counts: 1e6*float(np.sum(counts)))
     monkeypatch.setattr(scsf.ENPT2Session, '_cutoff_gain', 1e9)
     path = tmp_path/'refined.npz'
     with op.prepare_enpt2(-80., c, eps_variational=1e-2) as session:
@@ -475,7 +476,7 @@ def test_adaptive_cutoff_refinement_rebaselines_and_checkpoints(tmp_path, monkey
 
 def test_adaptive_cutoff_keeps_cutoff_when_probes_do_not_pay(monkeypatch):
     op, c = _refinement_case()
-    monkeypatch.setattr(scsf.ENPT2Session, '_sampling_seconds', lambda self, selected, counts: 0.)
+    monkeypatch.setattr(scsf.ENPT2Session, '_sampling_seconds', lambda self, populations, counts: 0.)
     with op.prepare_enpt2(-80., c, eps_variational=1e-2) as session:
         initial = session.eps2_deterministic
         session.estimate(relative_error=.05)

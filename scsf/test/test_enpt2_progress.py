@@ -92,8 +92,8 @@ def test_builtin_printer_heartbeat_reads_native_counters_and_stops(capsys):
     try:assert polled.wait(1.)
     finally:printer.stop()
     output=capsys.readouterr().out
-    assert 'native batch leaves=3/10' in output
-    assert 'batch external CSFs visited=17' in output
+    assert '3/10 leaves done' in output
+    assert '17 external CSFs so far in this batch' in output
     assert printer._thread is None
 
 
@@ -107,8 +107,8 @@ def test_native_progress_and_counts_checkpoint_roundtrip(tmp_path,capsys):
         assert not snapshot['running']
         assert snapshot['completed_leaves']==snapshot['total_leaves']
     output=capsys.readouterr().out
-    assert 'ENPT2 preparing:' in output and 'ENPT2 complete:' in output
-    assert 'fine external CSFs visited=' in output
+    assert 'ENPT2 | Step 1: deterministic pass' in output and 'ENPT2 | Result: PT2 =' in output
+    assert 'external CSFs evaluated exactly' in output
     with op.prepare_enpt2(e,c,checkpoint=path) as restored:
         np.testing.assert_array_equal(restored.external_csfs_per_leaf,result.external_csfs_per_leaf)
         again=restored.estimate(relative_error=0)
@@ -130,3 +130,30 @@ def test_older_checkpoint_without_counts_keeps_cached_energies_and_unknown_count
         np.testing.assert_array_equal(result.corrections,expected.corrections)
         assert result.stats['fine_external_csfs'] == 0
         assert result.stats['unknown_fine_leaf_counts'] == len(result.prefix_paths)
+
+
+def test_running_estimates_are_labelled_and_end_at_the_final_result():
+    import scsf
+    from .reference.oracle import random_hamiltonian
+    ham = random_hamiltonian(8, seed=71)
+    labels = list(basis(8, 8, 0))[::5]
+    c = np.random.default_rng(4).normal(size=len(labels)); c /= np.linalg.norm(c)
+    op = scsf.csf_structured_op(ham, basis(8, 8, 0, labels), nthreads=2)
+    events = []
+    with op.prepare_enpt2(-80., c, eps_variational=1e-2, seed=5, progress=events.append) as session:
+        session._adaptive_cutoff = False
+        result = session.estimate(relative_error=.01)
+    with op.prepare_enpt2(-80., c, eps_variational=1e-2, seed=5) as quiet:
+        quiet._adaptive_cutoff = False
+        reference = quiet.estimate(relative_error=.01)
+    np.testing.assert_array_equal(result.corrections, reference.corrections)
+    np.testing.assert_array_equal(result.covariance, reference.covariance)
+    partial = [e for e in events if e['phase'] == 'terminal_progress' and 'partial_corrections' in e]
+    assert partial, 'terminal batches report running estimates'
+    for event in events:
+        if event['phase'] not in ('pilot_complete', 'complete'):
+            assert 'corrections' not in event and 'standard_errors' not in event
+    last = partial[-1]
+    assert last['selected_completed'] == last['selected_total']
+    np.testing.assert_allclose(last['partial_corrections'], result.corrections, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(last['partial_standard_errors'], result.standard_errors, rtol=0, atol=1e-15)
