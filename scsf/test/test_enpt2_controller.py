@@ -4,7 +4,7 @@ import json
 import numpy as np
 import pytest
 import scsf
-from benchmarks.prefix_controller import PopulationSession, simulate
+from .reference.population import PopulationSession
 from .reference.enpt2_cases import case
 from .test_point_group import basis
 from .reference.oracle import random_hamiltonian, hamiltonian_block
@@ -128,10 +128,16 @@ def test_precision_policy_is_unbiased_and_reports_misses_without_redrawing():
     rng = np.random.default_rng(32)
     deterministic = -np.exp(np.linspace(-4, 0, 240))[:, None]*np.array([[1., .01]])
     fine = deterministic*(1+rng.normal(0, .1, (240, 2)))
-    report = simulate(deterministic, fine, seeds=192, target=.02)
-    variance = np.array(report['mean_true_variance'])
-    assert np.all(abs(np.array(report['bias'])) < 4*np.sqrt(variance/192))
-    np.testing.assert_allclose(report['mean_reported_variance'], variance, rtol=.4)
+    exact, errors, reported, true = fine.sum(axis=0), [], [], []
+    for seed in range(600001, 600001+192):
+        replay = PopulationSession(deterministic, fine, seed)
+        estimate = replay.estimate(relative_error=.02)
+        errors.append(estimate.corrections-exact)
+        reported.append(np.diag(estimate.covariance))
+        true.append(replay.conditional_variance.copy())
+    variance = np.mean(true, axis=0)
+    assert np.all(abs(np.mean(errors, axis=0)) < 4*np.sqrt(variance/192))
+    np.testing.assert_allclose(np.mean(reported, axis=0), variance, rtol=.4)
     session = PopulationSession(deterministic, fine, 8)
     result = session.estimate(relative_error=.02)
     assert result.stats['epoch_id'] == 1 and len(session._history) == 1

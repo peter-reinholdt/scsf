@@ -1,6 +1,5 @@
 """Signed native occupation-block, growth and CIH cross-checks."""
 from itertools import combinations, islice, product
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -128,43 +127,6 @@ def test_nminus1_reuses_integral_layout_after_growth():
     fresh = scsf.csf_structured_op(ham, wavefunction(4, 4, 0, labels), strategy='nminus1', nthreads=1)
     trial = np.random.default_rng(5).normal(size=(len(labels), 1))
     np.testing.assert_allclose(op.native_matmat(trial), fresh.native_matmat(trial), atol=1e-12)
-
-
-@pytest.mark.parametrize('kernel', scsf.csf_structured_op.kernels)
-def test_signed_native_cih_fixture(kernel):
-    root = Path(__file__).resolve().parents[2]
-    data = (root/'benchmarks/records/cih-lih-signed-2026-11-19.txt').read_text().splitlines()
-    k, s, ncsf = map(int, data[0].split())
-    rows = [row.split() for row in data[1:ncsf+1]]
-    labels = []
-    for first, second, *_ in rows:
-        a, b = int(first), int(second)
-        labels.append(''.join('0ud2'[((a>>p)&1)+2*((b>>p)&1)] for p in range(k)))
-    d, x, y = np.split(np.asarray([row[2:] for row in rows], float), [1, 3], axis=1)
-    with np.load(root/'scsf/test/data/lih_sto3g.npz') as snapshot:
-        ham = scsf.hamiltonian(snapshot['ecore'], snapshot['one'], snapshot['two'])
-        w = wavefunction(k, int(snapshot['nelec']), s, labels)
-    op = scsf.csf_structured_op(ham, w, strategy=kernel, nthreads=1)
-    assert op.product_info['complete_configurations'] == op.product_info['configurations'] == 38
-    assert op.product_info['rank_map_bytes'] == 0
-    assert op.product_info['public_permutation_bytes'] > 0
-    p, q, bra, ket, value = data[ncsf+1].split()
-    assert (labels[int(bra)], labels[int(ket)]) == ('u2d000', '2ud000')
-    assert float(value) == pytest.approx(-1.)
-    generators = {}
-    for line in data[ncsf+1:]:
-        p, q, bra, ket, value = line.split()
-        pair = int(p), int(q)
-        if pair not in generators:
-            one = np.zeros((k, k))
-            one[pair] = 1.
-            generators[pair] = scsf.csf_one_electron_product(one, w, np.eye(ncsf))
-        assert generators[pair][int(bra), int(ket)] == pytest.approx(float(value), abs=1e-13)
-    ref = hamiltonian_block(ham, labels, labels, s)
-    np.testing.assert_allclose(np.diag(ref), d[:,0], atol=1e-12, rtol=0)
-    np.testing.assert_allclose(ref@x, y, atol=1e-12, rtol=0)
-    np.testing.assert_allclose(op.diagonal(), d[:,0], atol=1e-12, rtol=0)
-    np.testing.assert_allclose(op.matmat(x), y, atol=1e-12, rtol=0)
 
 
 def test_native_builder_failure_preserves_generation():

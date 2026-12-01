@@ -2,7 +2,7 @@
 from threading import Event
 import numpy as np
 import pytest
-from benchmarks.prefix_controller import PopulationSession
+from .reference.population import PopulationSession
 from scsf.enpt2_progress import ProgressPrinter
 from .reference.enpt2_cases import case
 from .test_point_group import basis
