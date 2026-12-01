@@ -481,3 +481,9 @@ def test_adaptive_cutoff_keeps_cutoff_when_probes_do_not_pay(monkeypatch):
         initial = session.eps2_deterministic
         session.estimate(relative_error=.05)
         assert session.eps2_deterministic == initial and 'cutoff_refinements' not in session.stats
+
+
+def test_pilot_grows_with_stratum_size_within_bounds():
+    session = PopulationSession(-np.ones((10, 1)), -np.ones((10, 1)), 1)
+    sizes = [np.arange(n) for n in (0, 3, 8, 100, 512, 1000, 5000)]
+    assert session._pilot_counts(sizes) == [0, 3, 8, 8, 8, 16, 32]

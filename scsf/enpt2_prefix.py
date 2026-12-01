@@ -415,16 +415,30 @@ class ENPT2Session:
                 self._estimating = False
 
     _pilot_size = 8
+    _pilot_divisor = 64
+    _pilot_cap = 32
     _sd_margin = 2.
     _census_fraction = .8
     _near_zero_sigmas = 3.
 
+    def _pilot_counts(self, populations):
+        """Pilot leaves per stratum: at least _pilot_size, growing as N_h/64 up to 32.
+
+        Large frontiers make strata large; eight leaves then misjudge the
+        stratum variance. Offline (benzene, 8,192 leaves) the scaled pilot raised
+        true-SE target attainment from 90-95% to 100% at unchanged modelled cost:
+        pilot leaves are exact and also serve the final estimate.
+        """
+        divisor, cap = getattr(self, '_pilot_divisor', 64), getattr(self, '_pilot_cap', 32)
+        return [min(len(p), max(self._pilot_size, min(cap, -(-len(p)//divisor)))) for p in populations]
+
     def _start_plan(self, target):
         populations = [s[~self._known[s]] for s in self._strata]
-        if target == 0 or not any(len(p) > self._pilot_size for p in populations):
+        sizes = self._pilot_counts(populations)
+        if target == 0 or not any(len(p) > n for p, n in zip(populations, sizes)):
             selected, stage = populations, 'terminal'
         else:
-            selected = [self._pilot_rng.choice(p, min(self._pilot_size, len(p)), replace=False) for p in populations]
+            selected = [self._pilot_rng.choice(p, n, replace=False) for p, n in zip(populations, sizes)]
             stage = 'pilot'
         self._pending = dict(stage=stage, target=target,
             populations=[p.tolist() for p in populations], selected=[p.tolist() for p in selected],
@@ -561,8 +575,9 @@ class ENPT2Session:
             candidates.append(dict(eps=eps, sampling_seconds=sampling, pass_seconds=seconds))
             if seconds+sampling < self._cutoff_gain*best['total']:
                 best = dict(eps=eps, total=seconds+sampling, pass_seconds=seconds)
-            elif seconds+sampling > best['total']:
-                break
+            # Keep probing while an optimistic finer pass could still pay: a
+            # plan that is census-bound at several cutoffs need not improve at
+            # the first step even when a finer one wins.
             previous = seconds
         self.stats['cutoff_probe_seconds'] = self.stats.get('cutoff_probe_seconds', 0.)+probe_seconds
         self.stats['cutoff_candidates'] = candidates
@@ -857,7 +872,8 @@ class ENPT2Session:
                 pilot_rng=self._pilot_rng.bit_generator.state, production_rng=self._rng.bit_generator.state,
                 pending=self._pending, history=self._history, stats=self.stats,
                 strata=[s.tolist() for s in self._strata],
-                policy=dict(pilot_size=self._pilot_size, sd_margin=self._sd_margin,
+                policy=dict(pilot_size=self._pilot_size, pilot_divisor=self._pilot_divisor, pilot_cap=self._pilot_cap,
+                    sd_margin=self._sd_margin,
                     census_fraction=self._census_fraction, near_zero_sigmas=self._near_zero_sigmas))
             path, temporary = Path(path), None
             try:
@@ -941,6 +957,9 @@ class ENPT2Session:
         self._pilot_rng, self._rng, self._pending = pilot_rng, rng, pending
         self._epoch, self._history, self.seed = metadata['epoch'], metadata['history'], metadata['seed']
         self._pilot_size, self._sd_margin = pilot_size, policy['sd_margin']
+        # Checkpoints from before the scaled pilot planned with a fixed size.
+        self._pilot_divisor = _integer(policy.get('pilot_divisor', 2**62), 'checkpoint pilot_divisor')
+        self._pilot_cap = _integer(policy.get('pilot_cap', pilot_size), 'checkpoint pilot_cap')
         self._census_fraction, self._near_zero_sigmas = policy['census_fraction'], policy['near_zero_sigmas']
         # Rebuilding currently repeats the deterministic pass. Account for that work
         # and its diagnostics; checkpoint restoration is not free preparation.

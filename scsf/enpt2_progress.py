@@ -134,7 +134,9 @@ class ProgressPrinter:
         self._print(text+f"  [{format_seconds(perf_counter()-self._stage_started)}]")
 
     def _on_pilot_complete(self, event):
-        self._print(f"  pilot estimate: PT2 = {format_energies(event['corrections'], event['standard_errors'])}")
+        self._print(f"  pilot estimate: PT2 = {format_energies(event['corrections'], event['standard_errors'])}"
+                    f"  [{format_seconds(perf_counter()-self._stage_started)}, "
+                    f"{event.get('fine_external_csfs', 0):.3g} external CSFs]")
 
     def _on_cutoff_probing(self, event):
         self._begin('cutoff_probing', f"choosing the deterministic threshold: probing the "
