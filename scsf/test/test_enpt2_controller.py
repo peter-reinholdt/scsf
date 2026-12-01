@@ -172,7 +172,7 @@ def test_checkpoint_pending_sample_replays_across_resources(tmp_path, monkeypatc
         assert not session._known.any() and len(session._pending['done']) == 32
         session.save_checkpoint(checkpoint)
         saved_stats=dict(session.stats)
-        with pytest.raises(ValueError, match='original relative_error'):
+        with pytest.raises(ValueError, match='original precision target'):
             session.estimate(relative_error=.1)
         monkeypatch.setattr(cls, 'prefix_enpt2_evaluate', original)
         expected = session.estimate(relative_error=0)
@@ -487,3 +487,55 @@ def test_pilot_grows_with_stratum_size_within_bounds():
     session = PopulationSession(-np.ones((10, 1)), -np.ones((10, 1)), 1)
     sizes = [np.arange(n) for n in (0, 3, 8, 100, 512, 1000, 5000)]
     assert session._pilot_counts(sizes) == [0, 3, 8, 8, 8, 16, 32]
+
+
+def test_absolute_target_plans_against_hartree_and_skips_near_zero_census():
+    rng = np.random.default_rng(11)
+    deterministic = -np.exp(np.linspace(-6, -1, 3000))[:, None]
+    fine = deterministic*(1+rng.normal(0, .3, deterministic.shape))
+    goal = 1e-2*abs(fine.sum())
+    absolute = PopulationSession(deterministic, fine, 3).estimate(absolute_error=goal)
+    relative = PopulationSession(deterministic, fine, 3).estimate(relative_error=1e-2)
+    assert absolute.precision_status == 'target_met' and absolute.standard_errors[0] <= goal
+    assert absolute.stats['absolute_error'] == goal and absolute.stats['relative_error'] is None
+    # The same target in hartree plans essentially the same sample.
+    a, r = (sum(x.stats['planning']['terminal_counts']) for x in (absolute, relative))
+    assert abs(a-r) <= .02*r
+    # A total near zero: the relative request must census, the absolute one need not.
+    signed = np.concatenate([deterministic, -deterministic[::-1]])
+    signed_fine = np.concatenate([fine, -fine[::-1]*1.001])
+    near_zero = PopulationSession(signed, signed_fine, 5).estimate(relative_error=.1)
+    assert near_zero.precision_status == 'complete'
+    absolute_zero = PopulationSession(signed, signed_fine, 5).estimate(absolute_error=4*goal)
+    assert absolute_zero.precision_status == 'target_met' and not absolute_zero.deterministically_complete
+
+
+def test_absolute_target_api_cli_and_checkpoint(tmp_path, capsys):
+    from scsf.drivers import csf_driver
+    op, e, c, b, d = case()
+    exact = np.sum(b.sum(axis=1)**2/d, axis=0)
+    np.testing.assert_allclose(op.enpt2(e, c, absolute_error=0).corrections, exact, atol=1e-12)
+    with pytest.raises(ValueError, match='not both'):
+        op.enpt2(e, c, relative_error=.01, absolute_error=1e-4)
+    for bad in (-1., np.inf):
+        with pytest.raises(ValueError, match='absolute_error'):
+            op.enpt2(e, c, absolute_error=bad)
+    path = tmp_path/'absolute.npz'
+    with op.prepare_enpt2(e, c, eps_variational=1e-3) as session:
+        session._start_plan(1e-5, 'absolute')
+        session.save_checkpoint(path)
+    with op.prepare_enpt2(e, c, checkpoint=path) as resumed:
+        assert resumed._pending['target_mode'] == 'absolute'
+        with pytest.raises(ValueError, match='original precision target'):
+            resumed.estimate(relative_error=1e-5)
+        result = resumed.estimate(absolute_error=1e-5)
+        assert result.stats['absolute_error'] == 1e-5
+    csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--eps', '.05', '--enpt2-error', '1e-6',
+                     '--nthreads', '2'])
+    output = capsys.readouterr().out
+    assert 'Target: standard error 1e-06 Eh for every root' in output
+    assert 'ENPT2 absolute target=1e-06 Eh' in output
+    for extra in (['--enpt2-error', '1e-6', '--enpt2-relative-error', '.01'], ['--enpt2-error', '-1'],
+                  ['--enpt2-error', '1e-6', '--enpt2-deterministic', '1e-5']):
+        with pytest.raises(SystemExit):
+            csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--nthreads', '2']+extra)

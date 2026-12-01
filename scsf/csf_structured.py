@@ -250,35 +250,34 @@ class csf_structured_op:
         """Prepare cached ENPT2 with native rows and optional selection provenance."""
         return self._prefix_session(energies, coefficients, eps_variational=eps_variational, seed=seed, checkpoint=checkpoint, canonical=True, progress=progress)
 
-    def enpt2(self, energies, coefficients, *, eps_variational=None, relative_error=2e-3, seed=0, progress=False):
-        """Estimate full ENPT2 with a relative one-sigma target for every root.
+    def enpt2(self, energies, coefficients, *, eps_variational=None, relative_error=None, absolute_error=None,
+              seed=0, progress=False, _canonical=False):
+        """Estimate full ENPT2 with a one-sigma precision target for every root.
 
+        relative_error (default 0.002) bounds sigma/abs(PT2); absolute_error
+        bounds sigma in hartree. Give at most one; zero requests an exact census.
         precision_status reports complete, target_met, precision_miss or
-        unresolved_zero_variance. Zero relative_error requests an exact census.
-        Pass total variational energies including ecore and normalized vectors.
-        The deterministic cutoff is 0.01*eps_variational; omit eps_variational
-        only when the operator retains the threshold from HCI selection, or when
-        requesting exact PT2. Exact requests bypass the screened baseline.
-        progress=True prints stage updates and native work counters; a callable
-        receives progress dictionaries without changing the sampling plan.
+        unresolved_zero_variance. Pass total variational energies including
+        ecore and normalized vectors. The deterministic cutoff starts at
+        0.01*eps_variational and may be refined after the pilot; omit
+        eps_variational only when the operator retains the threshold from HCI
+        selection, or when requesting exact PT2. Exact requests bypass the
+        screened baseline. progress=True prints stage updates and native work
+        counters; a callable receives progress dictionaries without changing
+        the sampling plan.
         """
-        relative_error = float(relative_error)
-        if not np.isfinite(relative_error) or relative_error < 0:
-            raise ValueError('relative_error must be finite and nonnegative')
-        with self._prefix_session(energies, coefficients, seed=seed,
-                                  _eps2_deterministic=0. if relative_error == 0 else None,
+        from .enpt2_prefix import _target
+        mode, target = _target(relative_error, absolute_error)
+        with self._prefix_session(energies, coefficients, seed=seed, canonical=_canonical,
+                                  _eps2_deterministic=0. if target == 0 else None,
                                   eps_variational=eps_variational, progress=progress) as session:
-            return session.estimate(relative_error=relative_error)
+            return session.estimate(**{mode+'_error': target})
 
-    def native_enpt2(self, energies, coefficients, *, eps_variational=None, relative_error=2e-3, seed=0, progress=False):
+    def native_enpt2(self, energies, coefficients, *, eps_variational=None, relative_error=None,
+                     absolute_error=None, seed=0, progress=False):
         """Estimate ENPT2 with coefficient rows in native block order."""
-        relative_error = float(relative_error)
-        if not np.isfinite(relative_error) or relative_error < 0:
-            raise ValueError('relative_error must be finite and nonnegative')
-        with self._prefix_session(energies, coefficients, seed=seed, canonical=True,
-                                  _eps2_deterministic=0. if relative_error == 0 else None,
-                                  eps_variational=eps_variational, progress=progress) as session:
-            return session.estimate(relative_error=relative_error)
+        return self.enpt2(energies, coefficients, eps_variational=eps_variational, relative_error=relative_error,
+                          absolute_error=absolute_error, seed=seed, progress=progress, _canonical=True)
 
     def deterministic_enpt2(self, energies, coefficients, eps2, *, progress=False, _canonical=False):
         """Screened ENPT2 from one deterministic pass at a fixed cutoff, without sampling.

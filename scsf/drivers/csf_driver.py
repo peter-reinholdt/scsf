@@ -110,6 +110,9 @@ def build_parser():
     perturbation.add_argument('--enpt2', action='store_true', help='compute ENPT2 after the final Davidson solve')
     perturbation.add_argument('--enpt2-relative-error', type=float,
                               help='relative one-sigma target for every PT2 root; 0 requests exact PT2 (default: 0.002)')
+    perturbation.add_argument('--enpt2-error', type=float, metavar='EH',
+                              help='absolute one-sigma target in hartree for every PT2 root, instead of '
+                                   '--enpt2-relative-error; 0 requests exact PT2 (implies --enpt2)')
     perturbation.add_argument('--enpt2-deterministic', type=float, metavar='EPS2',
                               help='screened deterministic ENPT2 only, dropping couplings below EPS2 hartree; '
                                    'no stochastic correction, so EPS2>0 is biased and 0 is exact (implies --enpt2)')
@@ -178,12 +181,21 @@ def configure_driver(args, parser):
     if args.enpt2_deterministic is not None:
         if not np.isfinite(args.enpt2_deterministic) or args.enpt2_deterministic < 0:
             parser.error('--enpt2-deterministic must be finite and nonnegative')
-        if args.enpt2_relative_error is not None or args.enpt2_checkpoint is not None:
+        if (args.enpt2_relative_error is not None or args.enpt2_error is not None
+                or args.enpt2_checkpoint is not None):
             parser.error('--enpt2-deterministic has no stochastic part; it excludes '
-                         '--enpt2-relative-error and --enpt2-checkpoint')
+                         '--enpt2-relative-error, --enpt2-error and --enpt2-checkpoint')
         args.enpt2 = True
+    elif args.enpt2_error is not None:
+        args.enpt2 = True
+        if args.enpt2_relative_error is not None:
+            parser.error('give --enpt2-relative-error or --enpt2-error, not both')
+        if not np.isfinite(args.enpt2_error) or args.enpt2_error < 0:
+            parser.error('--enpt2-error must be finite and nonnegative')
     elif args.enpt2_relative_error is None:
         args.enpt2_relative_error = 2e-3
+    else:
+        args.enpt2 = True  # a precision target implies --enpt2
     if args.enpt2_relative_error is not None and (not np.isfinite(args.enpt2_relative_error) or args.enpt2_relative_error < 0):
         parser.error('--enpt2-relative-error must be finite and nonnegative')
     if not 0 <= args.enpt2_seed < 2**64:
@@ -393,14 +405,16 @@ def run_hci(args, parser, started):
                 correction = op.native_deterministic_enpt2(energies, vectors, args.enpt2_deterministic,
                                                            progress=not args.quiet)
             elif args.enpt2_checkpoint is None:
-                correction = op.native_enpt2(energies, vectors,
-                    eps_variational=args.eps, relative_error=args.enpt2_relative_error, seed=args.enpt2_seed, progress=not args.quiet)
+                correction = op.native_enpt2(energies, vectors, eps_variational=args.eps,
+                    relative_error=args.enpt2_relative_error, absolute_error=args.enpt2_error,
+                    seed=args.enpt2_seed, progress=not args.quiet)
             else:
                 checkpoint = args.enpt2_checkpoint
                 with op.prepare_native_enpt2(energies, vectors, eps_variational=args.eps, seed=args.enpt2_seed,
                         checkpoint=checkpoint if checkpoint.exists() else None, progress=not args.quiet) as session:
                     try:
-                        correction = session.estimate(relative_error=args.enpt2_relative_error)
+                        correction = session.estimate(relative_error=args.enpt2_relative_error,
+                                                      absolute_error=args.enpt2_error)
                     finally:
                         session.save_checkpoint(checkpoint)
         except ValueError as exc:
@@ -419,7 +433,9 @@ def run_hci(args, parser, started):
                     f'screened external CSFs visited={stats.get("deterministic_external_csfs", 0):,}, '
                     f'leaves={stats["prefix_population"]}, ')
         else:
-            work = (f'ENPT2 relative target={args.enpt2_relative_error:g}, '
+            target = (f'absolute target={args.enpt2_error:g} Eh' if args.enpt2_error is not None
+                      else f'relative target={args.enpt2_relative_error:g}')
+            work = (f'ENPT2 {target}, '
                     f'eps2_deterministic={stats["eps2_deterministic"]:g}, '
                     f'fine external CSFs visited={stats.get("fine_external_csfs", 0):,}, '
                     f'cached prefixes={stats["cached_prefixes"]}/{stats["prefix_population"]}, ')

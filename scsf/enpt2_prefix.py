@@ -48,6 +48,18 @@ class ENPT2Result:
             out=np.full_like(self.standard_errors, np.inf), where=self.corrections != 0)
 
 
+def _target(relative_error, absolute_error):
+    """Resolve the precision request to ('relative'|'absolute', value)."""
+    if relative_error is not None and absolute_error is not None:
+        raise ValueError('give relative_error or absolute_error, not both')
+    mode, value = (('absolute', absolute_error) if absolute_error is not None
+                   else ('relative', 2e-3 if relative_error is None else relative_error))
+    value = float(value)
+    if not np.isfinite(value) or value < 0:
+        raise ValueError(f'{mode}_error must be finite and nonnegative')
+    return mode, value
+
+
 def _strata(deterministic, *, _bins=_STRATA):
     score = np.max(np.abs(deterministic), axis=1)
     order = np.argsort(-score, kind='stable')
@@ -432,7 +444,7 @@ class ENPT2Session:
         divisor, cap = getattr(self, '_pilot_divisor', 64), getattr(self, '_pilot_cap', 32)
         return [min(len(p), max(self._pilot_size, min(cap, -(-len(p)//divisor)))) for p in populations]
 
-    def _start_plan(self, target):
+    def _start_plan(self, target, mode='relative'):
         populations = [s[~self._known[s]] for s in self._strata]
         sizes = self._pilot_counts(populations)
         if target == 0 or not any(len(p) > n for p, n in zip(populations, sizes)):
@@ -440,7 +452,7 @@ class ENPT2Session:
         else:
             selected = [self._pilot_rng.choice(p, n, replace=False) for p, n in zip(populations, sizes)]
             stage = 'pilot'
-        self._pending = dict(stage=stage, target=target,
+        self._pending = dict(stage=stage, target=target, target_mode=mode,
             populations=[p.tolist() for p in populations], selected=[p.tolist() for p in selected],
             done=[], planning={})
 
@@ -461,12 +473,16 @@ class ENPT2Session:
         # Unresolved zero pilot variance does not certify a zero tail: census
         # that stratum. A sign-uncertain/near-zero total uses a full census.
         forced = (sizes <= 2) | np.any(variances <= 0, axis=1)
-        if np.any(abs(prediction) <= self._near_zero_sigmas*np.sqrt(pilot_variance)):
+        relative = self._pending.get('target_mode', 'relative') == 'relative'
+        # A relative target is ill-defined for a sign-uncertain total; an
+        # absolute target in hartree does not need that census.
+        if relative and np.any(abs(prediction) <= self._near_zero_sigmas*np.sqrt(pilot_variance)):
             forced[:] = True
         counts = np.where(forced, sizes, np.minimum(sizes, 2))
         # Keep the tested population-proportional allocation, with a monotone
         # integer schedule. Pilot variances only choose the overall budget.
-        target2 = (self._pending['target']*abs(prediction))**2
+        target2 = ((self._pending['target']*abs(prediction))**2 if relative
+                   else np.full_like(prediction, self._pending['target']**2))
         def predicted_variance():
             return np.sum((sizes*(sizes-counts)/np.maximum(counts, 1))[:, None]*variances, axis=0)
         while np.any(self._sd_margin**2*predicted_variance() > target2) and np.any(counts < sizes):
@@ -646,6 +662,7 @@ class ENPT2Session:
             planning['cutoff_candidates'] = self.stats['cutoff_candidates']
         self._known = known
         self._pending = dict(stage='terminal', target=pending['target'],
+            target_mode=pending.get('target_mode', 'relative'),
             populations=[p.tolist() for p in populations], selected=[p.tolist() for p in selected],
             done=[], planning=planning)
 
@@ -750,29 +767,31 @@ class ENPT2Session:
                 deterministic_external_csfs_per_leaf=self._deterministic_csfs.copy(),
                 prefix_paths=self._paths)
 
-    def estimate(self, *, relative_error=2e-3):
+    def estimate(self, *, relative_error=None, absolute_error=None):
         """Return one fixed terminal estimate and its measured precision status.
 
-        All requested roots must satisfy sigma/abs(PT2) <= relative_error.
-        relative_error=0 requests a complete zero-cutoff census. Interrupted calls
-        retain the selected experiment; call again with the same target to resume,
-        or save_checkpoint() and restore it with prepare_enpt2(checkpoint=...).
+        With relative_error (default 0.002) every root must satisfy
+        sigma/abs(PT2) <= relative_error; with absolute_error (hartree) every
+        root must satisfy sigma <= absolute_error. Give at most one; zero
+        requests a complete zero-cutoff census. Interrupted calls retain the
+        selected experiment; call again with the same target to resume, or
+        save_checkpoint() and restore it with prepare_enpt2(checkpoint=...).
         """
-        target = float(relative_error)
-        if not np.isfinite(target) or target < 0:
-            raise ValueError('relative_error must be finite and nonnegative')
+        mode, target = _target(relative_error, absolute_error)
         with self._op._growth_lock:
             self._check()
             if self._estimating:
                 raise RuntimeError('an ENPT2 estimate is already running')
-            if self._pending is not None and self._pending['target'] != target:
-                raise ValueError('resume the unfinished ENPT2 plan with its original relative_error')
+            if self._pending is not None and (self._pending['target'] != target or
+                    self._pending.get('target_mode', 'relative') != mode):
+                raise ValueError('resume the unfinished ENPT2 plan with its original precision target')
             self._estimating = True
             try:
                 self._begin_reporting()
                 if self._pending is None:
-                    self._start_plan(target)
-                self._notify(self._pending['stage']+'_start', relative_error=target)
+                    self._start_plan(target, mode)
+                request = {mode+'_error': target}
+                self._notify(self._pending['stage']+'_start', **request)
                 self._evaluate_pending()
                 if self._pending['stage'] == 'pilot':
                     if getattr(self, '_progress', None) is not None:
@@ -782,7 +801,7 @@ class ENPT2Session:
                         self._notify('pilot_complete', corrections=pilot_value.tolist(),
                             standard_errors=np.sqrt(np.maximum(0., np.diag(pilot_cov))).tolist(), diagnostics_only=True)
                     self._finish_pilot()
-                    self._notify('terminal_plan', relative_error=target, planning=self._pending['planning'])
+                    self._notify('terminal_plan', planning=self._pending['planning'], **request)
                     self._evaluate_pending()
                 pending = self._pending
                 design = tuple([np.asarray(s, dtype=np.intp) for s in pending[key]]
@@ -801,10 +820,13 @@ class ENPT2Session:
                 ratios = np.divide(se, abs(correction), out=np.full_like(se, np.inf), where=correction != 0)
                 if complete:
                     ratios.fill(0.)
+                met = np.all(ratios <= target) if mode == 'relative' else np.all(se <= target)
                 status = ('complete' if complete else 'unresolved_zero_variance' if np.any(se == 0)
-                          else 'target_met' if np.all(ratios <= target) else 'precision_miss')
+                          else 'target_met' if met else 'precision_miss')
                 stats = dict(self.stats, seed=self.seed, epoch_id=self._epoch+1,
-                    relative_error=target, relative_standard_errors=ratios.tolist(),
+                    relative_error=target if mode == 'relative' else None,
+                    absolute_error=target if mode == 'absolute' else None,
+                    relative_standard_errors=ratios.tolist(),
                     cached_prefixes=int(known.sum()), residual_prefixes=int((~known).sum()),
                     terminal_sample_prefixes=sum(len(s) for s in design[1]),
                     eps2_deterministic=self.eps2_deterministic,
@@ -819,15 +841,16 @@ class ENPT2Session:
                     deterministic_external_csfs_per_leaf=self._deterministic_csfs.copy() if hasattr(self, '_deterministic_csfs') else None,
                     prefix_paths=self._paths if hasattr(self, '_paths') else ())
                 self._notify('complete', corrections=correction.tolist(), standard_errors=se.tolist(),
-                             precision_status=status, relative_error=target,
-                             relative_standard_errors=ratios.tolist(), baseline_corrections=self._baseline.tolist())
+                             precision_status=status, relative_standard_errors=ratios.tolist(),
+                             baseline_corrections=self._baseline.tolist(), **request)
                 self._known, self.stats = known, stats
                 if complete and self._history and self._history[-1]['status'] == 'complete':
                     previous = self._history[-1]
                     previous['cached_repeats'] = previous.get('cached_repeats', 0)+1
                     previous['last_target'] = target
                 else:
-                    self._history.append(dict(target=target, status=status, planning=pending['planning']))
+                    self._history.append(dict(target=target, target_mode=mode, status=status,
+                                              planning=pending['planning']))
                 self._epoch += 1
                 self._pending = None
                 return result
@@ -921,7 +944,8 @@ class ENPT2Session:
         pending = metadata['pending']
         if pending is not None:
             target = pending['target']
-            if pending['stage'] not in ('pilot', 'terminal') or not np.isfinite(target) or target < 0:
+            if (pending['stage'] not in ('pilot', 'terminal') or not np.isfinite(target) or target < 0 or
+                    pending.get('target_mode', 'relative') not in ('relative', 'absolute')):
                 raise ValueError('invalid ENPT2 checkpoint plan')
             groups = pending['populations']
             if len(groups) != len(pending['selected']):

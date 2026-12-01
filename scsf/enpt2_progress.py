@@ -100,14 +100,17 @@ class ProgressPrinter:
                     f"{event['deterministic_external_csfs']:.3g} external CSFs]")
 
     def _target(self, event):
-        target = event.get('relative_error')
-        if target is None or getattr(self, '_announced', None) == target:
+        relative, absolute = event.get('relative_error'), event.get('absolute_error')
+        target = relative if absolute is None else absolute
+        if target is None or getattr(self, '_announced', None) == (relative, absolute):
             return
-        self._announced = target
+        self._announced = (relative, absolute)
         if target == 0:
             self._print('Target: exact PT2 (every leaf evaluated)')
+        elif absolute is not None:
+            self._print(f'Target: standard error {absolute:.3g} Eh for every root')
         else:
-            self._print(f'Target: relative standard error {100*target:.3g}% of PT2 for every root')
+            self._print(f'Target: relative standard error {100*relative:.3g}% of PT2 for every root')
 
     def _on_pilot_start(self, event):
         self._target(event)
@@ -188,7 +191,11 @@ class ProgressPrinter:
             remainder = [v-b for v, b in zip(values, baseline)]
             self._print(f"  = deterministic {format_energies(baseline)} + sampled remainder {format_energies(remainder)}")
         target, ratios = event.get('relative_error'), event.get('relative_standard_errors')
-        if target and ratios is not None:
+        absolute = event.get('absolute_error')
+        if absolute:
+            achieved = ', '.join(f'{e:.3g}' for e in errors)
+            self._print(f"  standard error {achieved} Eh (target {absolute:.3g} Eh): {status}")
+        elif target and ratios is not None:
             achieved = ', '.join(f'{100*r:.3g}%' for r in ratios)
             self._print(f"  relative standard error {achieved} (target {100*target:.3g}%): {status}")
         else:

@@ -85,9 +85,11 @@ leading-block preconditioner and Jacobi–Davidson corrections.
 
 ENPT2 uses stratified sampling of exclusive, adaptive occupation prefixes and
 caches complete zero-cutoff contributions. Use `--enpt2` after the final Davidson
-solve. The only accuracy control is `--enpt2-relative-error` (default `0.002`),
+solve. The accuracy control is `--enpt2-relative-error` (default `0.002`),
 which requests an estimated one-sigma error relative to the PT2 correction for
-every root. Set it to zero for exact PT2. `--enpt2-seed` controls reproducibility;
+every root, or alternatively `--enpt2-error EH`, an absolute one-sigma target in
+hartree for every root (useful for energy differences and for corrections near
+zero). Either implies `--enpt2`; set it to zero for exact PT2. `--enpt2-seed` controls reproducibility;
 `--enpt2-checkpoint path.npz` saves progress and resumes a compatible calculation.
 For a fixed-cutoff estimate without sampling, `--enpt2-deterministic EPS2`
 (implies `--enpt2`) runs only the screened deterministic pass: couplings whose
@@ -127,6 +129,7 @@ The driver remaps the previous Davidson vectors when selected rows move.
 
 ```python
 result = op.enpt2(energies, coefficients, eps_variational=1e-3, relative_error=2e-3, seed=11)
+absolute = op.enpt2(energies, coefficients, eps_variational=1e-3, absolute_error=1e-5)  # hartree
 print(result.corrections, result.standard_errors, result.precision_status)
 exact = op.enpt2(energies, coefficients, relative_error=0)
 ```
