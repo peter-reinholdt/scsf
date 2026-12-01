@@ -12,7 +12,7 @@ import scsf
 from ..config import default_cli_threads
 from .solvers import solve_ci
 from .response import grow_space, resp, one_electron_ao2mo, print_var_summary
-from .molecular import MO_SYMMETRY_ATOL, integrals_from_scf, run_scf
+from .molecular import MO_SYMMETRY_ATOL, integrals_from_scf, point_group_choice, run_scf
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -26,7 +26,10 @@ def build_parser():
     parser.add_argument('--component', type=str.upper, choices=('X', 'Y', 'Z'))
     parser.add_argument('--state', type=int, default=0)
     parser.add_argument('--point-group', nargs='?', const='auto',
-                        help='use point-group blocks, optionally with the named subgroup')
+                        help='point-group blocks (default: on, largest D2h subgroup); '
+                             'optionally name a subgroup')
+    parser.add_argument('--no-point-group', dest='point_group', action='store_const', const='off',
+                        help='disable orbital symmetry')
     parser.add_argument('--target-irrep', help='label or code of the CI reference sector')
     parser.add_argument('--nthreads', type=int, default=default_cli_threads(),
                         help='native workers (default: available physical cores, up to 256)')
@@ -42,7 +45,7 @@ def main(argv=None):
     if args.state < 0 or not 1 <= args.nthreads <= 256 or (not np.isfinite(args.eps)) or (args.eps < 0):
         parser.error('require state>=0, threads in 1..256, and finite eps>=0')
     scsf.set_num_threads(args.nthreads)
-    group = args.point_group if args.target_irrep is None else args.point_group or 'auto'
+    group = point_group_choice(args.point_group, args.target_irrep, parser)
     try:
         mf = run_scf(args.xyz, args.basis, args.charge, 0, args.ncore, parser,
                      symmetry=True, point_group=group)

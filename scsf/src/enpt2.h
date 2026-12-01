@@ -67,6 +67,7 @@ struct Counts {
     size_t path_hits=0,path_misses=0,target_paths=0,block_contractions=0;
     size_t prefix_source_checks=0;
     size_t hash_collisions=0;
+    size_t count_passes=0,count_visits=0,count_ns=0;
 
     void merge(const Counts &other) {
         leaves+=other.leaves;
@@ -91,6 +92,9 @@ struct Counts {
         block_contractions+=other.block_contractions;
         prefix_source_checks+=other.prefix_source_checks;
         hash_collisions+=other.hash_collisions;
+        count_passes+=other.count_passes;
+        count_visits+=other.count_visits;
+        count_ns+=other.count_ns;
     }
 };
 
@@ -971,38 +975,79 @@ public:
         open_shells_.reserve(occupied_sites);
         exchange_weights_.reserve(exchange_terms);
     }
-    bool process(const unsigned char *digits,int depth,Root *roots,Counts &stats) {
-        size_=0;
+    // Every accepted parent transfer of a prefix, in a fixed source order.
+    // Generation and counting share it, so a count is never smaller than the
+    // number of records that generation of the same prefix appends.
+    template<class Emit>
+    void accepted_transfers(const unsigned char *digits,int depth,size_t &checks,size_t &visits,
+                            size_t &rejected,Emit emit) {
         std::fill(fixed_.begin(),fixed_.end(),-1);
         for(int i=0;i<depth;++i)fixed_[ctx_.sites[i]]=digits[i];
-        auto started=Clock::now();
-        try {
-            const auto generate=[&](size_t id) {
-                ++stats.prefix_source_checks;
-                const double maximum=ctx_.weights[id];
-                if(!maximum)return;
-                const auto &group=ctx_.primary.groups[id];
-                const auto &source_key=group.block->key;
+        const auto generate=[&](size_t id) {
+            ++checks;
+            const double maximum=ctx_.weights[id];
+            if(!maximum)return;
+            const auto &group=ctx_.primary.groups[id];
+            const auto &source_key=group.block->key;
+            const auto &cfg=*group.cfg;
+            constrained_transfers(cfg,basis_.symmetry(),fixed_.data(),ctx_.sites,depth,
+                ctx_.ordered,maximum,ctx_.eps,
+                [&](const Transfer &move,bool bounded) {
+                    ++visits;
+                    if(!move.order && group.block->complete())return;
+                    if((!bounded || (ctx_.block_screening && move.order==1)) &&
+                       ctx_.reject(cfg,source_key,move,maximum)) {
+                        ++rejected;
+                        return;
+                    }
+                    emit(id,group,move);
+                });
+        };
+        if(ctx_.prefix_sources)ctx_.prefix_sources->compatible(digits,depth,generate);
+        else for(size_t id=0;id<ctx_.weights.size();++id)generate(id);
+    }
+    // Records per descendant prefix at the next `levels` sites, without
+    // building target keys. Bin codes are base-3 with the shallowest new site
+    // most significant. Returns the total count.
+    size_t count(const unsigned char *digits,int depth,int levels,std::vector<size_t> &bins,Counts &stats) {
+        const auto started=Clock::now();
+        size_t bin_count=1;
+        for(int l=0;l<levels;++l)bin_count*=3;
+        bins.assign(bin_count,0);
+        size_t total=0,checks=0,visits=0,rejected=0;
+        accepted_transfers(digits,depth,checks,visits,rejected,
+            [&](size_t,const Primary::Group &group,const Transfer &move) {
                 const auto &cfg=*group.cfg;
-                constrained_transfers(cfg,basis_.symmetry(),fixed_.data(),ctx_.sites,depth,
-                    ctx_.ordered,maximum,ctx_.eps,
-                    [&](const Transfer &move,bool bounded) {
-                        ++stats.visits;
-                        if(!move.order && group.block->complete())return;
-                        if((!bounded || (ctx_.block_screening && move.order==1)) &&
-                           ctx_.reject(cfg,source_key,move,maximum)) {
-                            ++stats.screened;
-                            return;
-                        }
-                        candidate_=source_key;
-                        candidate_.transfer(move.holes,move.particles,move.order);
-                        const auto &spin=ctx_.spin[candidate_.singles()];
-                        if(spin && spin->size())append(id,move);
-                    });
-            };
-            if(ctx_.prefix_sources)ctx_.prefix_sources->compatible(digits,depth,generate);
-            else for(size_t id=0;id<ctx_.weights.size();++id)generate(id);
+                size_t code=0;
+                for(int l=0;l<levels;++l) {
+                    const int p=ctx_.sites[depth+l];
+                    int n=cfg[p];
+                    for(int i=0;i<move.order;++i)n+=(move.particles[i]==p)-(move.holes[i]==p);
+                    code=3*code+size_t(n);
+                }
+                ++bins[code];++total;
+            });
+        stats.count_visits+=visits;
+        stats.count_ns+=ns(started);
+        ++stats.count_passes;
+        return total;
+    }
+    size_t capacity() const {return capacity_;}
+    bool process(const unsigned char *digits,int depth,Root *roots,Counts &stats) {
+        size_=0;
+        auto started=Clock::now();
+        size_t seen=0;
+        try {
+            accepted_transfers(digits,depth,seen,stats.visits,stats.screened,
+                [&](size_t id,const Primary::Group &group,const Transfer &move) {
+                    candidate_=group.block->key;
+                    candidate_.transfer(move.holes,move.particles,move.order);
+                    const auto &spin=ctx_.spin[candidate_.singles()];
+                    if(spin && spin->size())append(id,move);
+                });
+            stats.prefix_source_checks+=seen;
         } catch(const LeafFull &) {
+            stats.prefix_source_checks+=seen;
             stats.generate_ns+=ns(started);
             if(depth!=ctx_.primary.k)return false;
             singleton(digits,roots,stats);

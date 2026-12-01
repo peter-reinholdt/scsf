@@ -20,20 +20,23 @@ struct PrefixProgress {
     }
 };
 
+#ifndef SCSF_COUNT_LEVELS
+#define SCSF_COUNT_LEVELS 9
+#endif
 class PrefixEngine {
     struct Leaf {std::string path;size_t cost=0,records=0;};
     std::shared_ptr<PrefixContext> core_;
     HCITransferBounds *bounds_;
     std::unique_ptr<PrefixSources> index_,census_;
     std::vector<double> expansion_;
-    size_t budget_,reservation_;
+    size_t budget_,reservation_,leaf_limit_;
     std::vector<Leaf> leaves_;
     std::vector<Root> deterministic_;
     std::vector<size_t> deterministic_csfs_,fine_csfs_;
     PrefixProgress *progress_;
     // These bound metadata and planning work, not occupation depth. A digit
     // string avoids integer overflow and also distinguishes leading zeros.
-    static constexpr size_t leaf_limit=2048,census_limit=1024;
+    static constexpr size_t census_limit=1024;
     bool feasible(const std::string &path) const {
         int electrons=core_->primary_.n,singles=0;
         for(char d:path){electrons-=d-'0';singles+=d=='1';}
@@ -104,48 +107,80 @@ class PrefixEngine {
         if(fixed)for(const auto &path:*fixed)leaves_.push_back(predict(path,*census_,expansion_));
         else leaves_.push_back(predict("",*census_,expansion_));
         const size_t total=leaves_[0].cost,target=std::max(size_t(1),total/512);
-        while(!fixed && total>=4096 && leaves_.size()+2<=leaf_limit) {
-            size_t best=no_row;
-            for(size_t i=0;i<leaves_.size();++i) {
-                const auto &p=leaves_[i];
-                if(p.path.size()==size_t(core_->primary_.k) || !p.cost)continue;
-                const auto priority=[&](const Leaf &leaf) {
-                    return std::make_pair(leaf.records>core_->slots_-core_->slots_/4,leaf.cost);
-                };
-                if(best==no_row || priority(p)>priority(leaves_[best]))best=i;
-            }
-            if(best==no_row || (leaves_.size()>=64 && leaves_[best].cost<=target &&
-                leaves_[best].records<=core_->slots_-core_->slots_/4))break;
+        const auto priority=[&](const Leaf &leaf) {
+            return std::make_pair(leaf.records>core_->slots_-core_->slots_/4,leaf.cost);
+        };
+        const auto lower=[&](size_t a,size_t b) {
+            const auto x=priority(leaves_[a]),y=priority(leaves_[b]);
+            return x==y ? a>b : x<y;
+        };
+        std::vector<size_t> storage;storage.reserve(leaf_limit_);
+        std::priority_queue<size_t,std::vector<size_t>,decltype(lower)> pending(lower,std::move(storage));
+        if(!fixed && leaves_[0].cost)pending.push(0);
+        while(!fixed && total>=4096 && !pending.empty() && leaves_.size()+2<=leaf_limit_) {
+            const size_t best=pending.top();
+            if(leaves_.size()>=64 && leaves_[best].cost<=target &&
+                leaves_[best].records<=core_->slots_-core_->slots_/4)break;
+            pending.pop();
             const std::string parent=leaves_[best].path;
             bool first=true;
             for(char d='0';d<='2';++d)if(feasible(parent+d)) {
                 auto child=predict(parent+d,*census_,expansion_);
+                const size_t id=first ? best : leaves_.size();
                 if(first){leaves_[best]=std::move(child);first=false;}else leaves_.push_back(std::move(child));
+                if(leaves_[id].cost && leaves_[id].path.size()<size_t(core_->primary_.k))pending.push(id);
             }
             if(first)throw std::logic_error("feasible prefix has no feasible child");
         }
         std::sort(leaves_.begin(),leaves_.end(),[](const Leaf &a,const Leaf &b){return a.path<b.path;});
         for(const auto &leaf:leaves_)paths.push_back(leaf.path);
+        stats["frontier_leaf_limit"]=leaf_limit_;
+        stats["frontier_stopped_at_limit"]=!fixed && total>=4096 && leaves_.size()+2>leaf_limit_;
+        stats["frontier_target_predicted_cost"]=target;
+        for(const auto &leaf:leaves_) {
+            stats["frontier_maximum_predicted_cost"]=std::max(stats["frontier_maximum_predicted_cost"],leaf.cost);
+            stats["frontier_maximum_predicted_records"]=std::max(stats["frontier_maximum_predicted_records"],leaf.records);
+        }
         stats["frontier_planning_ns"]=ns(started);stats["census_transfer_visits"]=0;
     }
 
 public:
     std::vector<std::string> paths;
     Stats stats;
-    static size_t reservation(const Primary &primary,size_t roots,size_t workers) {
+    static constexpr size_t default_leaf_limit=2048,maximum_leaf_limit=32768;
+    static void validate_leaf_limit(size_t limit) {
+        if(!limit || limit>maximum_leaf_limit)throw std::invalid_argument("invalid ENPT2 leaf limit");
+    }
+    static size_t task_capacity(size_t leaves,size_t workers) {
+        // More statistical observations do not require sixteen execution tasks
+        // each. Keep the existing refinement allowance for ordinary batches,
+        // then bound optional subdivision; exact overflow streaming remains.
+        return std::min(16*std::max(leaves,workers),
+                        std::max(leaves,16*std::max(default_leaf_limit,workers)));
+    }
+    static size_t reservation(const Primary &primary,size_t roots,size_t workers,size_t leaf_limit=default_leaf_limit) {
+        validate_leaf_limit(leaf_limit);
         const size_t lane=checked_add(sizeof(Counts)+2*sizeof(size_t)+sizeof(Leaf)+2*size_t(primary.k)+1,bytes_for(roots,sizeof(Root)));
-        const size_t tasks=16*std::max(leaf_limit,workers);
+        const size_t tasks=task_capacity(leaf_limit,workers);
         const size_t index=PrefixSources::reservation(std::min(primary.k,8),primary.groups.size());
         const size_t census=checked_add(bytes_for(primary.groups.size(),sizeof(double)),
             checked_add(index,bytes_for(size_t(primary.k)+1,sizeof(CensusStratum)+sizeof(unsigned char))));
         const size_t covariance=bytes_for(roots,bytes_for(roots,4*sizeof(double)));
-        return checked_add(covariance,checked_add(sizeof(PrefixEngine),checked_add(bytes_for(tasks,lane),
+        // Per worker: count histogram, its prefix sums, and the descendants one
+        // cut can emit (each a digit string plus stack metadata).
+        size_t bins=1;
+        for(int l=0;l<std::min(SCSF_COUNT_LEVELS,primary.k);++l)bins*=3;
+        const size_t counting=bytes_for(workers,checked_add(bytes_for(2*bins+2,sizeof(size_t)),
+            bytes_for(bins,checked_add(2*size_t(primary.k),4*sizeof(void*)+2*sizeof(double)))));
+        return checked_add(checked_add(covariance,counting),checked_add(sizeof(PrefixEngine),checked_add(bytes_for(tasks,lane),
             checked_add(bytes_for(leaf_limit,checked_add(2*size_t(primary.k)+256,bytes_for(roots,128))),
                         checked_add(index,census)))));
     }
     PrefixEngine(std::shared_ptr<PrefixContext> core,HCITransferBounds *bounds,double eps2_deterministic,
-                 size_t budget,size_t reserved,PrefixProgress *progress,const std::vector<std::string> &saved={})
-        :core_(std::move(core)),bounds_(bounds),budget_(budget),reservation_(reserved),progress_(progress),stats(core_->stats) {
+                 size_t budget,size_t reserved,PrefixProgress *progress,const std::vector<std::string> &saved={},
+                 size_t leaf_limit=default_leaf_limit)
+        :core_(std::move(core)),bounds_(bounds),budget_(budget),reservation_(reserved),leaf_limit_(leaf_limit),
+         progress_(progress),stats(core_->stats) {
         memory_left(budget_,checked_add(core_->stats.at("workspace_bytes"),reservation_),"ENPT2 prefix context");
         index_=std::make_unique<PrefixSources>(std::min(core_->primary_.k,8),core_->primary_,
             core_->weights_,core_->sites_,core_->sources_);
@@ -154,7 +189,7 @@ public:
         else {
             // Checkpoints supply the frozen population, independent of hardware.
             // Prefix-free coverage is verified by recursively closing siblings.
-            if(saved.size()>leaf_limit)throw std::invalid_argument("too many saved prefix leaves");
+            if(saved.size()>leaf_limit_)throw std::invalid_argument("too many saved prefix leaves");
             std::set<std::string> cover;
             for(const auto &p:saved) {
                 if(p.size()>size_t(core_->primary_.k) || p.find_first_not_of("012")!=std::string::npos || !feasible(p) ||
@@ -196,6 +231,7 @@ public:
         return values;
     }
     const std::vector<size_t> &deterministic_csfs() const {return deterministic_csfs_;}
+    size_t roots() const {return core_->ctx_->roots;}
     const std::vector<size_t> &fine_csfs() const {return fine_csfs_;}
     std::vector<Root> deterministic_roots() const {return reduce(deterministic_);}
     std::pair<std::vector<double>,std::vector<Root>> evaluate(const std::vector<size_t> &ids) {
@@ -207,6 +243,28 @@ public:
         std::vector<double> energies;energies.reserve(values.size());
         for(const auto &r:values)energies.push_back(r.energy.total());
         return {std::move(energies),reduce(values)};
+    }
+    // Screened energies of selected leaves at another cutoff, e.g. pilot probes
+    // for choosing the deterministic threshold. Neither the stored baseline nor
+    // any fine energy or count changes.
+    std::pair<std::vector<double>,std::vector<size_t>> screened(const std::vector<size_t> &ids,double eps) {
+        check_cutoff(eps);
+        for(size_t i=0;i<ids.size();++i)if(ids[i]>=paths.size() || (i && ids[i]<=ids[i-1]))
+            throw std::invalid_argument("prefix IDs must be distinct, sorted population indices");
+        std::vector<size_t> csfs;
+        const auto values=run(ids,eps,&csfs);
+        std::vector<double> energies;energies.reserve(values.size());
+        for(const auto &r:values)energies.push_back(r.energy.total());
+        return {std::move(energies),std::move(csfs)};
+    }
+    // Replace the stored deterministic baseline by a complete pass at a new
+    // cutoff. The frontier, fine energies and fine counts are unchanged.
+    void rebaseline(double eps) {
+        check_cutoff(eps);
+        std::vector<size_t> ids(paths.size());std::iota(ids.begin(),ids.end(),0);
+        std::vector<size_t> csfs;
+        auto values=run(ids,eps,&csfs);
+        deterministic_=std::move(values);deterministic_csfs_=std::move(csfs);
     }
     // Calibration-only deterministic sweeps reuse the physical context and frozen
     // frontier. They neither change the stored baseline nor any fine energy.
@@ -220,6 +278,11 @@ public:
         return {std::move(energies),reduce(values)};
     }
 private:
+    void check_cutoff(double eps) const {
+        if(!std::isfinite(eps) || eps<=0.)throw std::invalid_argument("screened ENPT2 cutoff must be positive and finite");
+        if(core_->ctx_->roots>1 && core_->root_weights_.empty())
+            throw std::invalid_argument("positive deterministic profiles require a screened context");
+    }
     std::vector<Root> reduce(const std::vector<Root> &values) const {
         const size_t roots=core_->ctx_->roots;std::vector<Root> result(roots);
         for(size_t i=0;i<values.size();++i)result[i%roots].merge(values[i]);
@@ -238,7 +301,7 @@ private:
         struct Task {std::string path;size_t owner,cost,records;};
         std::vector<Task> plan;
         for(size_t i=0;i<ids.size();++i)plan.push_back({paths[ids[i]],i,leaves_[ids[i]].cost,leaves_[ids[i]].records});
-        const size_t target=std::max(ids.size(),4*active),capacity=16*std::max(ids.size(),active);
+        const size_t target=std::max(ids.size(),4*active),capacity=task_capacity(ids.size(),active);
         // Execution subdivision is separate from the frozen statistical leaves.
         // Every task carries its owner through all further subdivisions. Enough
         // tasks alone does not balance a heavy leaf or make its records fit.
@@ -280,16 +343,63 @@ private:
         const size_t planning_ns=ns(planning);
         core_->workers_.run(plan.size(),[&](size_t task,size_t worker) {
             const auto &prefix=plan[task];auto &scratch=*core_->scratch_[worker];
-            std::vector<unsigned char> digits(k);
-            for(size_t p=0;p<prefix.path.size();++p)digits[p]=prefix.path[p]-'0';
-            int current=prefix.path.size();
-            for(;;) {
-                if(!scratch.process(digits.data(),current,partial.data()+task*roots,counts[task])) {
-                    ++counts[task].splits;digits[current++]=0;continue;
+            auto &count=counts[task];
+            const size_t fit=scratch.capacity()-scratch.capacity()/4;
+            // Work stack of (digits, count-first). A prefix that overflows its
+            // arena is counted once over the next levels; the histogram is cut
+            // into the fewest descendants that fit, and empty descendants are
+            // skipped. Each record is then generated once more at most.
+            // (Counting before a predicted overflow cost more than it saved.)
+            struct Item {std::vector<unsigned char> digits;bool count_first;};
+            std::vector<Item> stack;
+            {
+                Item root{std::vector<unsigned char>(prefix.path.size()),false};
+                for(size_t p=0;p<prefix.path.size();++p)root.digits[p]=prefix.path[p]-'0';
+                stack.push_back(std::move(root));
+            }
+            std::vector<size_t> bins,sums;
+            while(!stack.empty()) {
+                Item item=std::move(stack.back());stack.pop_back();
+                const int depth=item.digits.size();
+                if(!item.count_first) {
+                    item.digits.resize(k);
+                    const bool done=scratch.process(item.digits.data(),depth,partial.data()+task*roots,count);
+                    item.digits.resize(depth);
+                    if(done)continue;
+                    ++count.splits;
                 }
-                while(current>int(prefix.path.size()) && digits[current-1]==2)--current;
-                if(current==int(prefix.path.size()))break;
-                ++digits[current-1];
+                // One count resolves nine levels (3^9 bins); the cut below still
+                // emits the shallowest fitting descendants, so extra levels add
+                // no tasks, only a few histogram digits per counted transfer.
+                const int levels=std::min(SCSF_COUNT_LEVELS,int(k)-depth);
+                item.digits.resize(k);
+                scratch.count(item.digits.data(),depth,levels,bins,count);
+                item.digits.resize(depth);
+                // Base-3 prefix sums let any histogram subtree be summed directly.
+                sums.assign(bins.size()+1,0);
+                for(size_t i=0;i<bins.size();++i)sums[i+1]=sums[i]+bins[i];
+                std::vector<Item> children;
+                const auto cut=[&](auto &&self,std::vector<unsigned char> &path,size_t code,int level)->void {
+                    size_t width=1;
+                    for(int l=level;l<levels;++l)width*=3;
+                    const size_t first=code*width,records=sums[first+width]-sums[first];
+                    if(!records)return;
+                    if(records<=fit || level==levels) {
+                        // Still too large at the deepest counted level: count it
+                        // again further down (a complete occupation streams).
+                        const bool again=records>fit && path.size()<size_t(k);
+                        children.push_back({path,again});
+                        return;
+                    }
+                    for(unsigned char d=0;d<3;++d) {
+                        path.push_back(d);
+                        self(self,path,3*code+d,level+1);
+                        path.pop_back();
+                    }
+                };
+                cut(cut,item.digits,0,0);
+                // Reverse so the stack processes descendants in digit order.
+                for(auto it=children.rbegin();it!=children.rend();++it)stack.push_back(std::move(*it));
             }
             if(observing) {
                 progress_->external_csfs.fetch_add(counts[task].external_ranks,std::memory_order_relaxed);
@@ -308,7 +418,7 @@ private:
         stats["transfer_visits"]+=total.visits;stats["connection_records"]+=total.connections;
         stats["prefix_source_checks"]+=total.prefix_source_checks;
         stats["external_ranks"]+=total.external_ranks;stats["block_contractions"]+=total.block_contractions;
-        stats["batch_splits"]+=total.splits;stats["generation_worker_ns"]+=total.generate_ns;
+        stats["batch_splits"]+=total.splits;stats["count_passes"]+=total.count_passes;stats["count_visits"]+=total.count_visits;stats["count_worker_ns"]+=total.count_ns;stats["generation_worker_ns"]+=total.generate_ns;
         stats["sort_worker_ns"]+=total.sort_ns;
         stats["diagonal_prepare_worker_ns"]+=total.diagonal_prepare_ns;
         stats["diagonal_apply_worker_ns"]+=total.diagonal_apply_ns;

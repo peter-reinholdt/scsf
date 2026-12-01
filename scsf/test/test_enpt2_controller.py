@@ -60,6 +60,61 @@ def test_sparse_frontier_is_prefix_free_and_hardware_independent():
     assert frontiers[0] == frontiers[1]
 
 
+def test_calibration_leaf_caps_are_nested_and_keep_exact_physics(tmp_path):
+    ham=random_hamiltonian(7,seed=71)
+    labels=list(basis(7,6,0))[::17]
+    c=np.random.default_rng(4).normal(size=len(labels));c/=np.linalg.norm(c)
+    op=scsf.csf_structured_op(ham,basis(7,6,0,labels),nthreads=2)
+    previous=None;exact=None
+    for cap in (16,64,256):
+        with op._prefix_session(-80.,c,eps_variational=1e-3,_leaf_limit=cap) as session:
+            paths=session._paths
+            assert 1<len(paths)<=cap
+            assert session.stats['frontier_leaf_limit']==cap
+            if previous is not None:
+                assert len(paths)>len(previous)
+                assert all(sum(p.startswith(q) for q in previous)==1 for p in paths)
+            result=session.estimate(relative_error=0)
+            if exact is None:exact=result.corrections
+            np.testing.assert_allclose(result.corrections,exact,atol=1e-11,rtol=0)
+            previous=paths
+            session.save_checkpoint(tmp_path/'cap.npz')
+    with op.prepare_enpt2(-80.,c,checkpoint=tmp_path/'cap.npz') as resumed:
+        assert resumed._paths==previous
+        assert resumed.stats['frontier_leaf_limit']==256
+        np.testing.assert_allclose(resumed.estimate().corrections,exact,atol=1e-11,rtol=0)
+    np.testing.assert_allclose(op._reference_enpt2(-80.,c).corrections,exact,atol=1e-11,rtol=0)
+
+
+@pytest.mark.parametrize('limit',[0,-1,32769,1.5])
+def test_invalid_calibration_leaf_limit_releases_operator(limit):
+    op,e,c,_,_=case()
+    with pytest.raises((ValueError,TypeError)):
+        op._prefix_session(e,c,eps_variational=1e-3,_leaf_limit=limit)
+    assert np.isfinite(op.matvec(c[:,0])).all()
+
+
+def test_large_frontier_checkpoint_replays_without_public_size_control(tmp_path):
+    k=9
+    one=np.diag(np.arange(1,k+1,dtype=float))
+    one[2,7]=one[7,2]=.2;one[3,8]=one[8,3]=.125
+    ham=scsf.Hamiltonian(0.,one,np.zeros((k,)*4))
+    op=scsf.csf_structured_op(ham,basis(k,8,0,['222200000']),nthreads=2,max_mem=128*1024**2)
+    paths=[''.join(p) for p in product('012',repeat=k) if sum(map(int,p))==8]
+    assert len(paths)>2048
+    expected=-2*(.2**2+.125**2)/5
+    checkpoint=tmp_path/'large.npz'
+    with op._prefix_session(20.,[1.],_eps2_deterministic=.1,_paths=paths,_leaf_limit=32768) as session:
+        result=session.estimate(relative_error=0)
+        np.testing.assert_allclose(result.corrections,[expected],atol=1e-14,rtol=0)
+        assert result.stats['peak_tracked_memory_bytes']<=128*1024**2
+        session.save_checkpoint(checkpoint)
+    with op.prepare_enpt2(20.,[1.],checkpoint=checkpoint) as restored:
+        assert restored._paths==tuple(paths)
+        assert restored.stats['frontier_leaf_limit']==32768
+        np.testing.assert_allclose(restored.estimate().corrections,[expected],atol=1e-14,rtol=0)
+
+
 @pytest.mark.parametrize('paths', [['0','00','1','2'], ['0','1'], ['0','1','3'], ['0','0','1','2']])
 def test_invalid_frontier_releases_operator(paths):
     op, e, c, _, _ = case()
@@ -355,3 +410,73 @@ def test_checkpoint_retains_earlier_relative_rule_after_default_changes(tmp_path
         assert resumed.eps2_deterministic == 1e-4
         np.testing.assert_array_equal(resumed._known,known)
         np.testing.assert_array_equal(resumed._fine,original)
+
+
+def _refinement_case():
+    ham = random_hamiltonian(8, seed=71)
+    labels = list(basis(8, 8, 0))[::5]
+    c = np.random.default_rng(4).normal(size=len(labels)); c /= np.linalg.norm(c)
+    return scsf.csf_structured_op(ham, basis(8, 8, 0, labels), nthreads=2), c
+
+
+def test_pilot_probes_do_not_change_baseline_and_match_profiles():
+    op, c = _refinement_case()
+    with op.prepare_enpt2(-80., c, eps_variational=1e-2) as session:
+        deterministic, baseline = session._deterministic.copy(), session._baseline.copy()
+        ids = np.arange(0, len(session._paths), 3)
+        for eps in (3e-5, 1e-6):
+            values, csfs, _ = session._native.prefix_enpt2_screened(ids, eps)
+            profile, _ = session._native._prefix_enpt2_profile(eps)
+            np.testing.assert_array_equal(values, profile[ids])
+            assert len(csfs) == len(ids)
+        np.testing.assert_array_equal(session._deterministic, deterministic)
+        np.testing.assert_array_equal(session._baseline, baseline)
+        for bad in (0., -1., np.inf):
+            with pytest.raises(ValueError):
+                session._native.prefix_enpt2_screened(ids, bad)
+        with pytest.raises(ValueError):
+            session._native.prefix_enpt2_screened(ids[::-1].copy(), 1e-5)
+        result = session.estimate(relative_error=0)
+    np.testing.assert_allclose(result.corrections, op._reference_enpt2(-80., c).corrections, atol=1e-11)
+
+
+def test_adaptive_cutoff_refinement_rebaselines_and_checkpoints(tmp_path, monkeypatch):
+    op, c = _refinement_case()
+    exact = op._reference_enpt2(-80., c).corrections
+    # Force the probe decision: make sampling dominate every pass cost.
+    monkeypatch.setattr(scsf.ENPT2Session, '_sampling_seconds',
+                        lambda self, selected, counts: 1e6*float(np.sum(counts)))
+    monkeypatch.setattr(scsf.ENPT2Session, '_cutoff_gain', 1e9)
+    path = tmp_path/'refined.npz'
+    with op.prepare_enpt2(-80., c, eps_variational=1e-2) as session:
+        initial = session.eps2_deterministic
+        result = session.estimate(relative_error=.05)
+        refined = session.eps2_deterministic
+        assert refined < initial and session.stats['cutoff_refinements'] == 1
+        assert session.stats['eps2_deterministic_initial'] == initial
+        assert result.stats['eps2_deterministic'] == refined
+        assert session.eps2_deterministic_ratio == pytest.approx(refined/1e-2, rel=1e-15)
+        candidates = result.stats['planning']['cutoff_candidates']
+        assert candidates[0]['eps'] == initial and len(candidates) > 1
+        refined_baseline = session._baseline.copy()
+        everything = np.arange(len(session._paths))
+        values, csfs, _ = session._native.prefix_enpt2_screened(everything, refined)
+        np.testing.assert_array_equal(values, session._deterministic)
+        np.testing.assert_array_equal(csfs, session._deterministic_csfs)
+        assert np.all(np.abs(result.corrections-exact) <= 6*result.standard_errors+1e-12)
+        session.save_checkpoint(path)
+        np.testing.assert_allclose(session.estimate(relative_error=0).corrections, exact, atol=1e-11)
+    np.testing.assert_allclose(refined_baseline, op._reference_enpt2(-80., c, eps=refined).corrections, atol=1e-12)
+    with op.prepare_enpt2(-80., c, checkpoint=path) as resumed:
+        assert resumed.eps2_deterministic == refined
+        np.testing.assert_array_equal(resumed._deterministic, session._deterministic)
+        np.testing.assert_allclose(resumed.estimate(relative_error=0).corrections, exact, atol=1e-11)
+
+
+def test_adaptive_cutoff_keeps_cutoff_when_probes_do_not_pay(monkeypatch):
+    op, c = _refinement_case()
+    monkeypatch.setattr(scsf.ENPT2Session, '_sampling_seconds', lambda self, selected, counts: 0.)
+    with op.prepare_enpt2(-80., c, eps_variational=1e-2) as session:
+        initial = session.eps2_deterministic
+        session.estimate(relative_error=.05)
+        assert session.eps2_deterministic == initial and 'cutoff_refinements' not in session.stats

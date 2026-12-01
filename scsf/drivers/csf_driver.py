@@ -22,7 +22,7 @@ import scsf
 from ..config import default_cli_threads
 from ..csf import _configuration
 from ..integrals import rotate_hamiltonian
-from .molecular import active_mo_symmetry, correlated_density, integrals_from_scf, run_scf
+from .molecular import active_mo_symmetry, correlated_density, integrals_from_scf, point_group_choice, run_scf
 from .solvers import solve_ci
 
 
@@ -45,7 +45,7 @@ def integrals(args, parser, *, packed_output=False):
         if args.ncore:
             parser.error('--ncore applies to XYZ input; snapshots must already contain active integrals')
         if args.point_group is not None:
-            parser.error('--point-group applies to XYZ input. Snapshots supply their own orbital irreps')
+            parser.error('--point-group/--no-point-group apply to XYZ input. Snapshots supply their own orbital irreps')
         try:
             ham, nelec = scsf.load_hamiltonian(args.integrals)
         except (KeyError, TypeError, ValueError) as exc:
@@ -58,7 +58,7 @@ def integrals(args, parser, *, packed_output=False):
         parser.error('--basis is required with --xyz')
     if args.nelec is not None:
         parser.error('--nelec applies to array snapshot input; XYZ uses the molecular charge')
-    group = args.point_group if args.target_irrep is None else args.point_group or 'auto'
+    group = point_group_choice(args.point_group, args.target_irrep, parser)
     try:
         mf = run_scf(args.xyz, args.basis, args.charge, args.two_s, args.ncore, parser,
                      point_group=group)
@@ -122,7 +122,10 @@ def build_parser():
     space.add_argument('--nelec', type=int)
     space.add_argument('--two-s', type=int, default=0, help='twice the target total spin')
     space.add_argument('--point-group', nargs='?', const='auto',
-                       help='enable orbital symmetry for XYZ input, optionally with a subgroup')
+                       help='orbital symmetry for XYZ input (default: on, largest D2h subgroup); '
+                            'optionally name a subgroup')
+    space.add_argument('--no-point-group', dest='point_group', action='store_const', const='off',
+                       help='disable orbital symmetry for XYZ input')
     space.add_argument('--target-irrep', help='restrict the CI to this irrep (name or numeric code)')
     space.add_argument('--reference', help='initial CSF path, right-padded with zeros (e.g. 2222 or 22ud)')
     space.add_argument('--natorb', nargs='?', const='sci', type=str.lower, choices=('sci', 'mp2', 'ccsd'),

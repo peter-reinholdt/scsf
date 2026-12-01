@@ -23,7 +23,7 @@ def test_diffuse_xyz_integrals_have_exact_real_symmetry(ncore,monkeypatch):
     monkeypatch.setattr(scf,'RHF',record_mf)
     parser=csf_driver.build_parser()
     args=parser.parse_args(['--xyz','examples/water.xyz','--basis','aug-cc-pvdz',
-                            '--ncore',str(ncore)])
+                            '--ncore',str(ncore),'--no-point-group'])
     ham,nelec=csf_driver.integrals(args,parser)
     h,g=ham.one_mo,ham.two_mo.transpose(0,2,1,3)
     np.testing.assert_array_equal(h,h.T)
@@ -168,6 +168,22 @@ def test_cli_defaults_count_physical_cores_within_affinity(tmp_path, monkeypatch
     assert csf_driver.build_parser().parse_args(['--integrals', LIH]).nthreads == 2
     args = polarizability.build_parser().parse_args(['--xyz', 'water.xyz', '--basis', 'sto-3g'])
     assert args.nthreads == 2
+
+
+def test_xyz_point_group_is_default_and_can_be_disabled():
+    pytest.importorskip('pyscf')
+    parser = csf_driver.build_parser()
+    ham, _ = csf_driver.integrals(parser.parse_args(['--xyz', 'examples/water.xyz', '--basis', 'sto-3g']), parser)
+    assert ham.symmetry is not None and ham.symmetry.group == 'C2v'
+    ham, _ = csf_driver.integrals(parser.parse_args(['--xyz', 'examples/water.xyz', '--basis', 'sto-3g',
+                                                     '--no-point-group']), parser)
+    assert ham.symmetry is None
+    for argv in (['--xyz', 'examples/water.xyz', '--basis', 'sto-3g', '--no-point-group', '--target-irrep', 'A1'],
+                 ['--integrals', LIH, '--no-point-group'], ['--integrals', LIH, '--point-group']):
+        with pytest.raises(SystemExit):
+            csf_driver.integrals(parser.parse_args(argv), parser)
+    assert polarizability.build_parser().parse_args(['--xyz', 'w.xyz', '--basis', 'sto-3g',
+                                                     '--no-point-group']).point_group == 'off'
 
 
 @pytest.mark.parametrize('unit, expected', [('csf', {'uudd00'}), ('configuration', {'uudd00', 'udud00'})])

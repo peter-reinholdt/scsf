@@ -8,6 +8,15 @@ import scsf
 MO_SYMMETRY_ATOL = 1e-10
 
 
+def point_group_choice(value, target_irrep, parser):
+    """Resolve --point-group/--no-point-group for XYZ input; symmetry is on by default."""
+    if value == 'off':
+        if target_irrep is not None:
+            parser.error('--target-irrep requires point-group symmetry; remove --no-point-group')
+        return None
+    return value or 'auto'
+
+
 def run_scf(xyz, basis, charge, two_s, ncore, parser, *, symmetry=False, point_group=None):
     from pyscf import gto, scf
 

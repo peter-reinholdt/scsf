@@ -39,6 +39,9 @@ class ProgressPrinter:
                 text = (f"deterministic PT2={self._values(event['deterministic_corrections'])} Eh; "
                         f"screened external CSFs visited={event['deterministic_external_csfs']:,}; "
                         f"leaves={event['leaf_population']:,}")
+            elif phase == 'rebaselined':
+                text = (f"deterministic cutoff refined to eps2_deterministic={event['eps2_deterministic']:.6g}; "
+                        f"deterministic PT2={self._values(event['deterministic_corrections'])} Eh")
             elif phase in ('pilot_complete', 'complete'):
                 label = 'diagnostic pilot estimate' if phase == 'pilot_complete' else event['precision_status']
                 text = (f"{label}; PT2={self._values(event['corrections'])} Eh; "

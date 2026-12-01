@@ -360,7 +360,11 @@ public:
         return pybind11::make_tuple(correction,minimum,positive,contributing,stats);
     }
     pybind11::tuple prepare_prefix_enpt2(const Array &energies,const Array &coefficients,
-                                        double offset,double tolerance,double eps2_deterministic,const std::vector<std::string> &paths={}) {
+                                        double offset,double tolerance,double eps2_deterministic,const std::vector<std::string> &paths={},
+                                        size_t leaf_limit=structured::pt2::PrefixEngine::default_leaf_limit) {
+        structured::pt2::PrefixEngine::validate_leaf_limit(leaf_limit);
+        leaf_limit=std::max(leaf_limit,paths.size());
+        structured::pt2::PrefixEngine::validate_leaf_limit(leaf_limit);
         if(energies.ndim()!=1 || !energies.size() || coefficients.ndim()!=2 ||
            size_t(coefficients.shape(0))!=primary_.size() || coefficients.shape(1)!=energies.size() ||
            !std::isfinite(tolerance) || tolerance<0. || !std::isfinite(offset) ||
@@ -377,7 +381,7 @@ public:
             const size_t old_bounds=bound_bytes();
             const size_t retained=checked_add(checked_add(integral_index_bytes(),diagonal_.capacity()*sizeof(double)),
                 checked_add(old_bounds,checked_add(current.at("metadata_bytes"),current.at("coefficient_bytes"))));
-            const size_t reserved=structured::pt2::PrefixEngine::reservation(primary_,energies.size(),workers_.count());
+            const size_t reserved=structured::pt2::PrefixEngine::reservation(primary_,energies.size(),workers_.count(),leaf_limit);
             if(eps2_deterministic && !bounds_)bounds_=std::make_shared<HCITransferBounds>(one_,two_,integrals_,primary_.native->symmetry());
             std::shared_ptr<structured::pt2::PrefixContext> core;
             structured::enpt2(primary_,workers_,one_.data(),integrals_,coefficients.data(),energies.data(),
@@ -388,7 +392,7 @@ public:
             core->stats["workspace_bytes"]-=added_bounds;
             const size_t final_retained=checked_add(retained,added_bounds);
             auto prepared=std::make_shared<structured::pt2::PrefixEngine>(core,bounds_.get(),eps2_deterministic,
-                memory_left(memory_limit_,final_retained,"ENPT2 prefix retained storage"),reserved,&prefix_progress_,paths);
+                memory_left(memory_limit_,final_retained,"ENPT2 prefix retained storage"),reserved,&prefix_progress_,paths,leaf_limit);
             const size_t peak=checked_add(final_retained,prepared->stats.at("workspace_bytes"));
             record_peak(peak,"ENPT2 prefix workspace");
             prepared->stats["peak_tracked_memory_bytes"]=peak;
@@ -424,6 +428,32 @@ public:
         Array values({pybind11::ssize_t(energies.size()/roots.size()),pybind11::ssize_t(roots.size())});
         std::copy(energies.begin(),energies.end(),values.mutable_data());
         return pybind11::make_tuple(values,prefix_result(roots,stats));
+    }
+    pybind11::tuple prefix_enpt2_screened(const std::vector<size_t> &ids,double eps) {
+        std::vector<double> energies;std::vector<size_t> csfs;Stats stats;size_t roots=0;
+        {
+            pybind11::gil_scoped_release release;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(!prefix_session_)throw std::logic_error("ENPT2 prefix session is closed");
+            std::tie(energies,csfs)=prefix_session_->screened(ids,eps);stats=prefix_session_->stats;
+            roots=prefix_session_->roots();
+        }
+        Array values({pybind11::ssize_t(ids.size()),pybind11::ssize_t(roots)});
+        std::copy(energies.begin(),energies.end(),values.mutable_data());
+        return pybind11::make_tuple(values,csfs,stats);
+    }
+    pybind11::tuple prefix_enpt2_rebaseline(double eps) {
+        std::vector<double> energies;std::vector<structured::pt2::Root> roots;Stats stats;
+        {
+            pybind11::gil_scoped_release release;
+            std::lock_guard<std::mutex> lock(mutex_);
+            if(!prefix_session_)throw std::logic_error("ENPT2 prefix session is closed");
+            prefix_session_->rebaseline(eps);
+            energies=prefix_session_->profile();roots=prefix_session_->deterministic_roots();stats=prefix_session_->stats;
+        }
+        Array profile({pybind11::ssize_t(energies.size()/roots.size()),pybind11::ssize_t(roots.size())});
+        std::copy(energies.begin(),energies.end(),profile.mutable_data());
+        return pybind11::make_tuple(profile,prefix_result(roots,stats));
     }
     pybind11::tuple prefix_enpt2_csfs() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -657,8 +687,11 @@ void bind_structured(pybind11::module_ &m) {
         .def("_reference_enpt2",&StructuredHamiltonian::enpt2)
         .def("prepare_prefix_enpt2",&StructuredHamiltonian::prepare_prefix_enpt2,
              pybind11::arg("energies"),pybind11::arg("coefficients"),pybind11::arg("offset"),
-             pybind11::arg("tolerance"),pybind11::arg("eps2_deterministic"),pybind11::arg("paths")=std::vector<std::string>{})
+             pybind11::arg("tolerance"),pybind11::arg("eps2_deterministic"),pybind11::arg("paths")=std::vector<std::string>{},
+             pybind11::arg("leaf_limit")=structured::pt2::PrefixEngine::default_leaf_limit)
         .def("prefix_enpt2_evaluate",&StructuredHamiltonian::prefix_enpt2_evaluate)
+        .def("prefix_enpt2_screened",&StructuredHamiltonian::prefix_enpt2_screened)
+        .def("prefix_enpt2_rebaseline",&StructuredHamiltonian::prefix_enpt2_rebaseline)
         .def("_prefix_enpt2_profile",&StructuredHamiltonian::prefix_enpt2_profile)
         .def("close_prefix_enpt2",&StructuredHamiltonian::close_prefix_enpt2)
         .def("prefix_enpt2_csfs",&StructuredHamiltonian::prefix_enpt2_csfs)
