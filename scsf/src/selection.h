@@ -13,6 +13,27 @@ inline bool screened(double bound,double weight,double eps,int k) {
     return product+margin<eps;
 }
 
+// screened(bound,weight,eps,k) for a fixed weight, eps and k, decided by one
+// double comparison away from the threshold. screened() is monotone in the
+// bound: (1+c) bound weight + c eps < eps with c=512 u (k+1). Bounds within a
+// relative 1e-9 band of the threshold, far wider than any rounding of the
+// long-double test, fall back to screened() itself, so decisions are identical.
+struct ScreenThreshold {
+    double weight,eps,low,high;
+    int k;
+    ScreenThreshold(double w,double e,int orbitals) : weight(w),eps(e),k(orbitals) {
+        const double c=512.*std::numeric_limits<double>::epsilon()*(k+1);
+        const double threshold=w>0. ? e*(1.-c)/((1.+c)*w) : std::numeric_limits<double>::infinity();
+        low=threshold*(1.-1e-9);
+        high=threshold*(1.+1e-9);
+    }
+    bool operator()(double bound) const {
+        if(bound>high)return false;
+        if(bound<low && bound!=0.)return true;
+        return screened(bound,weight,eps,k);
+    }
+};
+
 inline std::pair<Basis::Additions,Stats> hci(const structured::Primary &p,structured::Workers &workers,
         const double *h,const structured::SpatialERI &eri,const double *weights,double eps,bool complete,
         HCITransferBounds *bounds,size_t table_budget) {

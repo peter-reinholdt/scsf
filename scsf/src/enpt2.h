@@ -119,6 +119,7 @@ void constrained_transfers(const Config &source,const OrbitalSymmetry &sym,
         for(int n=0;n<-diff;++n)fixed_holes[nh++]=p;
         for(int n=0;n<diff;++n)fixed_particles[np++]=p;
     }
+    const ScreenThreshold screen(weight,eps,k);
     if(nh==2 && fixed_holes[0]>fixed_holes[1])std::swap(fixed_holes[0],fixed_holes[1]);
     if(np==2 && fixed_particles[0]>fixed_particles[1])std::swap(fixed_particles[0],fixed_particles[1]);
     const auto free=[&](int p) {return !fixed || fixed[p]<0;};
@@ -137,7 +138,7 @@ void constrained_transfers(const Config &source,const OrbitalSymmetry &sym,
             } else if(ordered.singles) {
                 auto [it,end]=ordered.bounds->ordered_singles(q,k);
                 for(;it!=end;++it) {
-                    if(screened(it->bound,weight,eps,k))break;
+                    if(screen(it->bound))break;
                     if(free(it->p))emit(it->p,0,true);
                 }
             } else {
@@ -152,7 +153,7 @@ void constrained_transfers(const Config &source,const OrbitalSymmetry &sym,
         } else if(ordered.doubles) {
             auto [it,end]=ordered.bounds->ordered_transfers(q,s,k);
             for(;it!=end;++it) {
-                if(screened(it->bound,weight,eps,k))break;
+                if(screen(it->bound))break;
                 const int a=fixed_particles[0];
                 if(np==1 ? (it->p==a && free(it->r)) || (it->r==a && free(it->p))
                          : free(it->p) && free(it->r))
@@ -286,6 +287,7 @@ struct Context {
     bool reject(const Config &source,const Occupation &key,const Transfer &move,double maximum) const {
         return eps && move.order && screened(connection_bound(source,key,move),maximum,eps,primary.k);
     }
+
 };
 
 struct Prefix {
@@ -636,9 +638,15 @@ class Scratch {
         }
         return diagonal_;
     }
+    // Diagonal timings are diagnostics. Clock reads cost about 3% of a screened
+    // pass at one per external occupation, so one tile in timing_stride is
+    // timed and scaled; worker-time totals elsewhere are measured exactly.
+    static constexpr unsigned timing_stride=16;
+    unsigned timing_tick_=0;
+    bool timed_=false;
     void prepare_diagonal(Counts &stats) {
         if(diagonal_ready_)return;
-        const auto started=Clock::now();
+        const auto started=timed_ ? Clock::now() : Clock::time_point{};
         const auto &factors=ctx_.diagonal_factors[target_open_];
         exchange_factors_=factors.empty() ? nullptr : factors.data();
         exchange_weights_.clear();
@@ -686,7 +694,7 @@ class Scratch {
             }
         }
         diagonal_ready_=true;
-        stats.diagonal_prepare_ns+=ns(started);
+        if(timed_)stats.diagonal_prepare_ns+=timing_stride*ns(started);
     }
     double reference_diagonal(size_t row,size_t rows,const SpinRanks &spin,Counts &stats) {
         const auto &connection=same_occupation(stats);
@@ -869,7 +877,7 @@ class Scratch {
     }
     template<bool Single>
     void sum_impl(size_t rows,const SpinRanks &spin,Root *roots,Counts &stats) {
-        const auto started=Clock::now();
+        const auto started=timed_ ? Clock::now() : Clock::time_point{};
         const size_t preparation_at_start=stats.diagonal_prepare_ns;
         const size_t root_count=Single ? 1 : ctx_.roots;
         const double energy=Single ? ctx_.energies[0] : 0.;
@@ -906,9 +914,10 @@ class Scratch {
                 ++root.contributing;
             }
         }
-        stats.diagonal_apply_ns+=ns(started)-(stats.diagonal_prepare_ns-preparation_at_start);
+        if(timed_)stats.diagonal_apply_ns+=timing_stride*ns(started)-(stats.diagonal_prepare_ns-preparation_at_start);
     }
     void sum(size_t rows,const SpinRanks &spin,Root *roots,Counts &stats) {
+        timed_=++timing_tick_%timing_stride==0;
         if(ctx_.roots==1)sum_impl<true>(rows,spin,roots,stats);
         else sum_impl<false>(rows,spin,roots,stats);
     }
@@ -1086,7 +1095,8 @@ public:
                 });
             }
             while(begin<hash_end) {
-                restore_key(links_[begin],key_);
+                // Without a collision key_ already holds this group's target.
+                if(collision)restore_key(links_[begin],key_);
                 size_t end=hash_end;
                 if(collision)for(end=begin+1;end<hash_end;++end) {
                     restore_key(links_[end],comparison_);
