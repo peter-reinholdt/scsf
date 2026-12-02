@@ -155,8 +155,7 @@ in each exclusive leaf, once for all roots, including zero-amplitude candidates.
 The deterministic pass visits only screened candidates. Fine counts are exact
 after evaluating a leaf and `-1` for unknown leaves; they are not predictions of
 the entire formal Hilbert space. `session.external_csfs_per_leaf` returns the
-current counts. Checkpoints retain available counts; old caches without counts
-remain unknown until evaluated again.
+current counts. Checkpoints retain the counts.
 
 The planner starts from the root occupation prefix and splits expensive regions
 using bounded structural probes. The resulting leaves can have different depths;
@@ -206,15 +205,9 @@ with op.prepare_enpt2(energies, coefficients, checkpoint='pt2.npz') as session:
 operator workspace; close them before products, density calculations or basis
 growth. Eigenpairs are copied; integral arrays must remain unchanged. Checkpoints
 validate physical inputs and variational-threshold provenance, retain the frozen leaf population, the sampling
-order and progress, and allow different execution resources. An unfinished plan
-from the earlier pilot/terminal planner is discarded on restore; its exact leaves are kept. Interrupted calls publish no
+order and progress, and allow different execution resources. Interrupted calls publish no
 partial estimate and resume with their original target. Successive estimates
 share a cache and must not be averaged as independent measurements.
-
-Prefix checkpoints written before the cutoff rename can still be resumed: their
-stored absolute cutoff and frozen experiment are preserved. If their variational
-threshold is known, its actual stored ratio is recorded; it is not silently
-replaced by the new default. Saving upgrades the checkpoint to the current schema.
 
 The experimental source/owner/comb samplers, legacy uniform sampler and their
 cutoff/sample-count/depth options have been retired. Historical experiments and

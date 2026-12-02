@@ -276,7 +276,7 @@ class csf_wfn:
         """Write the sector and ordered CSF labels as a plain basis file."""
         payload = dict(nbasis=self.nbasis, nelec=self.nelec, two_s=self.two_s, labels=list(self))
         if self.symmetry is not None:
-            payload.update(version=1, symmetry=self.symmetry._encode(), target_irrep=self.target_irrep)
+            payload.update(symmetry=self.symmetry._encode(), target_irrep=self.target_irrep)
         with open(filename, 'w', encoding='utf8') as stream:
             json.dump(payload, stream, indent=2)
             stream.write('\n')
@@ -287,13 +287,9 @@ class csf_wfn:
         with open(filename, encoding='utf8') as stream:
             data = json.load(stream)
         fields = {'nbasis', 'nelec', 'two_s', 'labels'}
-        if not isinstance(data, dict) or set(data) not in (fields, fields | {'version', 'symmetry', 'target_irrep'}):
+        if not isinstance(data, dict) or set(data) not in (fields, fields | {'symmetry', 'target_irrep'}):
             raise ValueError('basis file must contain nbasis, nelec, two_s and labels')
-        symmetry = None
-        if 'version' in data:
-            if data['version'] != 1:
-                raise ValueError('unsupported basis file version')
-            symmetry = PointGroup._decode(data['symmetry'])
+        symmetry = PointGroup._decode(data['symmetry']) if 'symmetry' in data else None
         wfn = cls(data['nbasis'], data['nelec'], data['two_s'], symmetry=symmetry,
                   target_irrep=data.get('target_irrep'))
         for label in data['labels']:

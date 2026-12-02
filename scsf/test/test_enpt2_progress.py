@@ -116,20 +116,3 @@ def test_native_progress_and_counts_checkpoint_roundtrip(tmp_path,capsys):
         np.testing.assert_array_equal(restored.external_csfs_per_leaf,result.external_csfs_per_leaf)
         again=restored.estimate(relative_error=0)
         assert again.stats['fine_external_csfs']==result.stats['fine_external_csfs']
-
-
-def test_older_checkpoint_without_counts_keeps_cached_energies_and_unknown_counts(tmp_path):
-    op,e,c,_,_=case()
-    path=tmp_path/'old-without-counts.npz'
-    with op.prepare_enpt2(e,c,eps_variational=1e-3) as session:
-        expected=session.estimate(relative_error=0)
-        session.save_checkpoint(path)
-    with np.load(path,allow_pickle=False) as data:
-        saved={key:data[key].copy() for key in data.files if key!='fine_external_csfs'}
-    np.savez_compressed(path,**saved)
-    with op.prepare_enpt2(e,c,checkpoint=path) as restored:
-        assert np.all(restored.external_csfs_per_leaf == -1)
-        result=restored.estimate(relative_error=0)
-        np.testing.assert_array_equal(result.corrections,expected.corrections)
-        assert result.stats['fine_external_csfs'] == 0
-        assert result.stats['unknown_fine_leaf_counts'] == len(result.prefix_paths)

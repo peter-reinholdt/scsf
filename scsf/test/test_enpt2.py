@@ -278,7 +278,7 @@ def test_cli_enpt2_runs_only_on_the_final_basis(natural, quiet, monkeypatch, cap
     assert ('ENPT2 | Step 1: deterministic pass' in output) == (not quiet)
     assert 'fine external CSFs visited=' in output
     assert result.stats['eps2_deterministic'] == pytest.approx(.0005)
-    assert result.precision_status in ('complete', 'target_met', 'precision_miss', 'unresolved_zero_variance')
+    assert result.precision_status in ('complete', 'target_met')
     assert f'ncsf={ncsf} energies=' in [line for line in output.splitlines() if line.startswith('iteration=')][-1]
     assert f'root=0 energy={result.variational_energies[0]:.12f}' in output
     assert f'root=0 enpt2={result.corrections[0]:.12f} corrected_energy={result.corrected_energies[0]:.12f}' in output

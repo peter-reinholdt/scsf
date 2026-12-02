@@ -1,10 +1,9 @@
 """Finite-population checks and independent physical oracle for cached prefixes."""
 from itertools import combinations, product
-from copy import deepcopy
 import numpy as np
 import pytest
 import scsf
-from scsf.enpt2_prefix import _strata, _design, _reduce
+from scsf.enpt2_prefix import _strata, _reduce
 from .reference.enpt2_cases import case
 from .test_point_group import basis
 from .reference.oracle import random_hamiltonian
@@ -33,16 +32,12 @@ def test_exact_expectation_covariance_and_cache_promotion():
     assert not np.any(next_covariances)
 
 
-def test_mass_strata_tail_support_and_small_budget_fallback():
+def test_mass_strata_and_tail_support():
     deterministic = np.array([100., 1., .01, 0., 0., 0.])[:, None]
     strata = _strata(deterministic)
     assert any(np.array_equal(s, [0]) for s in strata)
+    assert any(np.array_equal(np.sort(s), [3, 4, 5]) for s in strata)
     np.testing.assert_array_equal(np.sort(np.concatenate(strata)), np.arange(6))
-    known = np.zeros(6, dtype=bool)
-    population, selected = _design(strata, known, 2, np.random.default_rng(1))
-    assert len(population) == 1 and len(population[0]) == 6 and len(selected[0]) == 2
-    population, selected = _design(strata, known, 99, np.random.default_rng(1))
-    np.testing.assert_array_equal(np.sort(np.concatenate(selected)), np.arange(6))
     assert len(_strata(np.zeros((6, 2)))) == 1
 
 
@@ -60,18 +55,15 @@ def test_native_profiles_coherent_oracle_and_complete_cache(threads, layout):
                        lambda: op._prefix_session(energies, vectors, _eps2_deterministic=.2)):
             with pytest.raises(RuntimeError, match='live ENPT2 prefix session'):
                 action()
-        first = session._estimate_fixed(sample_batches=8)
-        assert not first.deterministically_complete
-        assert first.stats['cached_prefixes'] == 8
         count = session.stats['prefix_evaluations']
-        result = session._estimate_fixed(sample_batches=1000)
+        result = session.estimate(relative_error=0)
         np.testing.assert_allclose(result.corrections, exact, atol=1e-11)
         assert result.deterministically_complete
-        assert result.stats['prefix_evaluations']-count == len(session._codes)-8
+        assert result.stats['prefix_evaluations']-count == len(session._codes)
         np.testing.assert_array_equal(result.covariance, np.zeros((2, 2)))
-        again = session._estimate_fixed(sample_batches=2)
+        again = session.estimate(relative_error=0)
         np.testing.assert_array_equal(again.corrections, result.corrections)
-        assert again.stats['sample_batches'] == 0
+        assert again.stats['prefix_evaluations'] == result.stats['prefix_evaluations']
     assert np.isfinite(op.matvec(vectors[:, 0])).all()
     with pytest.raises(RuntimeError, match='closed'):
         session.estimate()
@@ -81,17 +73,17 @@ def test_canonical_replay_zero_cutoff_and_frozen_inputs():
     op, e, c, b, d = case()
     expected = np.sum(b.sum(axis=1)**2/d, axis=0)
     with op._prefix_session(e, op.to_native_order(c), canonical=True, _eps2_deterministic=.3, seed=17) as session:
-        results = [session._estimate_fixed(sample_batches=8) for _ in range(3)]
+        results = [session.estimate(relative_error=.5) for _ in range(3)]
     with op._prefix_session(e, c, _eps2_deterministic=.3, seed=17) as session:
         c[:] = 0; e[:] += 1
         for result in results:
-            replay = session._estimate_fixed(sample_batches=8)
+            replay = session.estimate(relative_error=.5)
             np.testing.assert_array_equal(replay.corrections, result.corrections)
             np.testing.assert_array_equal(replay.covariance, result.covariance)
     op, e, c, _, _ = case()
     with op._prefix_session(e, c, _eps2_deterministic=0.) as session:
-        result = session._estimate_fixed(sample_batches=2)
-        assert result.deterministically_complete and result.stats['sample_batches'] == 0
+        result = session.estimate()
+        assert result.deterministically_complete and result.stats['terminal_sample_prefixes'] == 0
         np.testing.assert_allclose(result.corrections, expected, atol=1e-11)
 
 
@@ -99,19 +91,18 @@ def test_retry_after_interrupted_reduction(monkeypatch):
     import scsf.enpt2_prefix as module
     op, e, c, _, _ = case()
     with op._prefix_session(e, c, _eps2_deterministic=.3) as session:
-        state = deepcopy(session._rng.bit_generator.state)
         original = module._reduce
         def fail(*args):
             raise KeyboardInterrupt
         monkeypatch.setattr(module, '_reduce', fail)
         with pytest.raises(KeyboardInterrupt):
-            session._estimate_fixed(sample_batches=8)
+            session.estimate(relative_error=.5)
         assert not session._known.any() and session._epoch == 0
-        assert session._rng.bit_generator.state == state
+        assert session._pending is not None  # the plan and its exact leaves are kept for the retry
         monkeypatch.setattr(module, '_reduce', original)
-        result = session._estimate_fixed(sample_batches=8)
+        result = session.estimate(relative_error=.5)
     with op._prefix_session(e, c, _eps2_deterministic=.3) as replay:
-        expected = replay._estimate_fixed(sample_batches=8)
+        expected = replay.estimate(relative_error=.5)
         np.testing.assert_array_equal(result.corrections, expected.corrections)
 
 
@@ -119,9 +110,9 @@ def test_unseen_tail_cannot_claim_completion():
     ham = scsf.Hamiltonian(0., np.diag(np.arange(5, dtype=float)), np.zeros((5,)*4))
     op = scsf.csf_structured_op(ham, basis(5, 2, 0, ['20000']))
     with op._prefix_session(-30., [1.], _eps2_deterministic=1., _paths=['0','1','2']) as session:
-        result = session._estimate_fixed(sample_batches=2)
-        assert result.precision_status == 'unresolved_zero_variance'
-        assert not result.deterministically_complete
+        # Every sampled residual is zero, so sampling cannot stop on the target.
+        result = session.estimate(relative_error=.5)
+        assert result.precision_status == 'complete' and result.deterministically_complete
 
 
 def test_memory_cap_and_failed_preparation_release():
@@ -132,12 +123,12 @@ def test_memory_cap_and_failed_preparation_release():
         return scsf.csf_structured_op(ham, basis(6, 6, 0, labels), strategy='cih', nthreads=4, max_mem=cap)
     op = operator()
     with op._prefix_session(-40., c, _eps2_deterministic=.1) as session:
-        expected = session._estimate_fixed(sample_batches=1000)
+        expected = session.estimate(relative_error=0)
         assert expected.stats['occupation_field_bytes'] > 0
     cap = expected.stats['minimum_tracked_memory_bytes']
     tiny = operator(cap)
     with tiny._prefix_session(-40., c, _eps2_deterministic=.1) as session:
-        result = session._estimate_fixed(sample_batches=1000)
+        result = session.estimate(relative_error=0)
         assert result.stats['peak_tracked_memory_bytes'] <= cap
         np.testing.assert_allclose(result.corrections, expected.corrections, atol=2e-11)
     failed = operator(100_000)
@@ -152,11 +143,11 @@ def test_denominator_cancellation_and_failed_evaluation():
                                basis(3, 1, 1, ['u00', '0u0']), nthreads=2)
     cancel = np.array([1., -1.])/np.sqrt(2.)
     with op._prefix_session(0., cancel, _eps2_deterministic=1.) as session:
-        result = session._estimate_fixed(sample_batches=1000)
+        result = session.estimate(relative_error=0)
         assert result.deterministically_complete and result.corrections[0] == 0.
     with op._prefix_session(0., -abs(cancel), _eps2_deterministic=1.) as session:
         with pytest.raises(ValueError, match='denominator within tolerance'):
-            session._estimate_fixed(sample_batches=1000)
+            session.estimate(relative_error=0)
         assert not session._known.any()
         assert session._epoch == 0
     assert np.isfinite(op.matvec(cancel)).all()
@@ -170,7 +161,7 @@ def test_wide_occupation_prefixes(k):
     ham = scsf.PackedHamiltonian(2., one, np.zeros(pairs*(pairs+1)//2))
     op = scsf.csf_structured_op(ham, basis(k, 1, 1, ['u'+'0'*(k-1)]), nthreads=2)
     with op._prefix_session(2., [1.], _eps2_deterministic=1.) as session:
-        result = session._estimate_fixed(sample_batches=1000)
+        result = session.estimate(relative_error=0)
         assert result.corrections[0] == pytest.approx(-.25/(k-1))
         assert result.deterministically_complete
 

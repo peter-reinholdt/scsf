@@ -358,36 +358,6 @@ def test_checkpoint_restores_ratio_provenance_and_rejects_changed_selection_eps(
     assert np.isfinite(op.matvec(c[:, 0])).all()
 
 
-@pytest.mark.parametrize('eps_variational', [None, 1e-3, 3e-3])
-def test_legacy_absolute_cutoff_checkpoint_keeps_its_frozen_baseline(tmp_path, eps_variational):
-    op, e, c, b, d = case()
-    path = tmp_path/'legacy.npz'
-    with op._prefix_session(e, c, _eps2_deterministic=1e-4) as session:
-        session._estimate_fixed(sample_batches=8)
-        session.save_checkpoint(path)
-        identity = session._fingerprint(_legacy=True)
-    with np.load(path, allow_pickle=False) as data:
-        payload = {k: data[k].copy() for k in data.files}
-    metadata = json.loads(str(payload['metadata']))
-    metadata.update(schema='adaptive-cached-stratified-prefix-v2', identity=identity,
-                    eps_coarse=metadata.pop('eps2_deterministic'))
-    metadata.pop('eps_variational'); metadata.pop('eps2_deterministic_ratio')
-    payload['coarse'] = payload.pop('deterministic')
-    payload['metadata'] = np.array(json.dumps(metadata))
-    np.savez(path, **payload)
-    with op.prepare_enpt2(e, c, eps_variational=eps_variational, checkpoint=path) as resumed:
-        assert resumed.eps2_deterministic == 1e-4
-        assert resumed.eps_variational == eps_variational
-        assert resumed._known.sum() == 8
-        assert resumed.eps2_deterministic_ratio == (1e-4/eps_variational if eps_variational is not None else None)
-        result = resumed.estimate(relative_error=0)
-        resumed.save_checkpoint(path)
-    np.testing.assert_allclose(result.corrections, np.sum(b.sum(axis=1)**2/d, axis=0), atol=1e-12)
-    with np.load(path, allow_pickle=False) as data:
-        assert json.loads(str(data['metadata']))['schema'].endswith('-v3')
-        assert 'deterministic' in data and 'coarse' not in data
-
-
 def test_manual_basis_growth_clears_selection_threshold_provenance():
     op, e, c, _, _ = case()
     op.select_hci(np.zeros(op.shape[0]), 1e-3)
@@ -408,7 +378,7 @@ def test_checkpoint_retains_earlier_relative_rule_after_default_changes(tmp_path
     with monkeypatch.context() as old:
         old.setattr(policy,'_EPS2_DETERMINISTIC_RATIO',.1)
         with op.prepare_enpt2(e,c,eps_variational=1e-3,seed=37) as session:
-            session._estimate_fixed(sample_batches=8)
+            session.estimate(relative_error=.5)
             original=session._fine.copy()
             known=session._known.copy()
             session.save_checkpoint(path)

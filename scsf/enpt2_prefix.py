@@ -1,5 +1,4 @@
 """Stratified external-prefix ENPT2 with exact contributions cached by epoch."""
-from copy import deepcopy
 from dataclasses import dataclass
 from time import perf_counter
 import hashlib
@@ -33,7 +32,6 @@ _STRATA = 8
 # Calibrated 2026-12-01 with count-then-split and the adaptive cutoff: 8192
 # leaves beat 2048 on benzene (-14%) and ozone/aug-cc-pVTZ (-6%, 3 seeds);
 # 32768 had per-leaf overheads that the cutoff cost model does not capture.
-# Checkpoints without a recorded limit were produced with the old 2048 default.
 _LEAF_LIMIT = 8192
 
 
@@ -91,30 +89,6 @@ def _strata(deterministic, *, _bins=_STRATA):
     if (~positive).any():
         result.append(order[~positive])
     return result
-
-
-def _design(strata, known, budget, rng):
-    residual = [s[~known[s]] for s in strata]
-    sizes = np.array([len(s) for s in residual])
-    budget = min(budget, int(sizes.sum()))
-    counts = np.minimum(sizes, 2)
-    if counts.sum() > budget:
-        # A very small request cannot estimate each stratum's variance. Use one
-        # uniform residual population, rather than silently omit tail support.
-        residual = [np.flatnonzero(~known)]
-        sizes = np.array([len(residual[0])])
-        counts = np.minimum(sizes, 2)
-    while counts.sum() < budget:
-        room = sizes-counts
-        weight = np.where(room > 0, sizes, 0)
-        raw = (budget-counts.sum())*weight/weight.sum()
-        extra = np.minimum(room, np.floor(raw).astype(int))
-        if not extra.sum():
-            extra[np.argmax(np.where(room > 0, raw-np.floor(raw), -1))] = 1
-        counts += extra
-    selected = [rng.choice(s, n, replace=False) if n else np.empty(0, dtype=int)
-                for s, n in zip(residual, counts)]
-    return residual, selected
 
 
 def _reduce(deterministic, fine, known, design):
@@ -175,12 +149,11 @@ class ENPT2Session:
             with np.load(checkpoint, allow_pickle=False) as data:
                 saved = {k: data[k].copy() for k in data.files}
             metadata = json.loads(str(saved['metadata']))
-            legacy_checkpoint = metadata.get('schema') == 'adaptive-cached-stratified-prefix-v2'
-            if metadata.get('schema') not in ('adaptive-cached-stratified-prefix-v2', 'adaptive-cached-stratified-prefix-v3'):
+            if metadata.get('schema') != 'adaptive-cached-stratified-prefix-v3':
                 raise ValueError('incompatible ENPT2 checkpoint schema')
             _paths = saved['paths'].tolist()
             if _leaf_limit is None:
-                _leaf_limit=metadata['stats'].get('frontier_leaf_limit',max(2048,len(_paths)))
+                _leaf_limit=metadata['stats']['frontier_leaf_limit']
         leaf_limit=_LEAF_LIMIT if _leaf_limit is None else _integer(_leaf_limit,'leaf limit')
         if not 1 <= leaf_limit <= 32768:
             raise ValueError('leaf limit must be between 1 and 32768')
@@ -197,15 +170,9 @@ class ENPT2Session:
                 if not 0 <= selection_eps < np.inf:
                     raise ValueError('eps_variational must be finite and nonnegative')
             if saved is not None:
-                if legacy_checkpoint:
-                    self.eps2_deterministic = metadata['eps_coarse']
-                    self.eps_variational = selection_eps
-                    self.eps2_deterministic_ratio = (self.eps2_deterministic/selection_eps
-                                                     if selection_eps is not None and selection_eps > 0 else None)
-                else:
-                    self.eps_variational = metadata['eps_variational']
-                    self.eps2_deterministic = metadata['eps2_deterministic']
-                    self.eps2_deterministic_ratio = metadata['eps2_deterministic_ratio']
+                self.eps_variational = metadata['eps_variational']
+                self.eps2_deterministic = metadata['eps2_deterministic']
+                self.eps2_deterministic_ratio = metadata['eps2_deterministic_ratio']
                 if selection_eps is not None and selection_eps != self.eps_variational:
                     raise ValueError('ENPT2 checkpoint variational threshold mismatch')
                 if _eps2_deterministic is not None and float(_eps2_deterministic) != self.eps2_deterministic:
@@ -281,20 +248,6 @@ class ENPT2Session:
             self._identity = self._fingerprint()
             self.stats['preparation_seconds'] = perf_counter()-started
             if saved is not None:
-                if legacy_checkpoint:
-                    if metadata['identity'] != self._fingerprint(_legacy=True):
-                        raise ValueError('ENPT2 checkpoint context mismatch')
-                    metadata.update(schema='adaptive-cached-stratified-prefix-v3', identity=self._identity,
-                        eps2_deterministic=metadata.pop('eps_coarse'), eps_variational=self.eps_variational,
-                        eps2_deterministic_ratio=self.eps2_deterministic_ratio)
-                    saved['deterministic'] = saved.pop('coarse')
-                    previous_stats = metadata['stats']
-                    if 'eps_coarse' in previous_stats:
-                        previous_stats['eps2_deterministic'] = previous_stats.pop('eps_coarse')
-                    previous_stats.update(eps_variational=self.eps_variational,
-                        eps2_deterministic_ratio=self.eps2_deterministic_ratio,
-                        checkpoint_upgraded_from='adaptive-cached-stratified-prefix-v2')
-                    saved['metadata'] = np.array(json.dumps(metadata))
                 self._restore(saved)
             self._notify('prepared', deterministic_corrections=self._baseline.tolist(),
                          pass_seconds=self.stats.get('prefix_evaluation_ns', 0)/1e9)
@@ -374,71 +327,6 @@ class ENPT2Session:
     def external_csfs_per_leaf(self):
         """Exact visited counts for evaluated fine leaves; -1 means unknown."""
         return self._fine_csfs.copy()
-
-    def _estimate_fixed(self, *, sample_batches=64):
-        """Publish one fixed-budget estimate, then promote its complete prefixes.
-
-        Zero observed variance does not prove completion. Cache exhaustion or a
-        complete residual census does. Cache state and RNG roll back on failure.
-        There is no averaging of correlated estimates from successive calls.
-        """
-        budget = _integer(sample_batches, 'sample_batches')
-        if not 2 <= budget <= np.iinfo(np.intp).max:
-            raise ValueError('sample_batches must be at least two and fit the native index')
-        with self._op._growth_lock:
-            self._check()
-            if self._estimating:
-                raise RuntimeError('an ENPT2 estimate is already running')
-            if self._pending is not None:
-                raise RuntimeError('finish the pending precision plan before a fixed test design')
-            self._estimating = True
-            state = deepcopy(self._rng.bit_generator.state)
-            try:
-                design = _design(self._strata, self._known, budget, self._rng)
-                ids = np.sort(np.concatenate(design[1]))
-                fine = self._fine.copy()
-                minimum, positive, contributing = self._minimum, self._positive, self._contributing
-                stats = dict(self.stats)
-                if len(ids):
-                    values, (_, m, p, c, native_stats) = self._native.prefix_enpt2_evaluate(ids)
-                    fine[ids] = values
-                    minimum = np.minimum(minimum, m)
-                    positive = positive+p
-                    contributing = contributing+c
-                    stats.update(native_stats)
-                correction, covariance = _reduce(self._deterministic, fine, self._known, design)
-                if not np.isfinite(correction).all() or not np.isfinite(covariance).all():
-                    raise FloatingPointError('nonfinite ENPT2 prefix statistics')
-                known = self._known.copy()
-                known[ids] = True
-                complete = bool(known.all())
-                if complete:
-                    correction = fine.sum(axis=0)
-                    covariance.fill(0.)
-                status = ('complete' if complete else 'unresolved_zero_variance'
-                          if np.any(np.diag(covariance) <= 0) else 'estimated')
-                stats.update(seed=self.seed, epoch_id=self._epoch+1, sample_batches=len(ids),
-                             cached_prefixes=int(known.sum()), residual_prefixes=int((~known).sum()),
-                             eps2_deterministic=self.eps2_deterministic,
-                             eps_variational=self.eps_variational,
-                             eps2_deterministic_ratio=self.eps2_deterministic_ratio, eps=0.,
-                             diagnostics_scope='deterministic pass and published fine prefix evaluations')
-                result = ENPT2Result(self._energies.copy(), correction, self._energies+correction,
-                    self._baseline.copy(), np.sqrt(np.maximum(0., np.diag(covariance))), covariance,
-                    status, complete, minimum.copy(), positive.copy(), contributing.copy(), stats)
-                self._known, self._fine = known, fine
-                if len(ids):
-                    _, counts = self._native.prefix_enpt2_csfs()
-                    self._fine_csfs[ids] = np.asarray(counts, dtype=np.int64)[ids]
-                self._minimum, self._positive, self._contributing = minimum, positive, contributing
-                self.stats = stats
-                self._epoch += 1
-                return result
-            except BaseException:
-                self._rng.bit_generator.state = state
-                raise
-            finally:
-                self._estimating = False
 
     # Sequential stratified sampling. The first round has today's pilot size
     # per stratum; each later round raises the total by _growth, shared in
@@ -577,7 +465,7 @@ class ENPT2Session:
             if self._estimating:
                 raise RuntimeError('an ENPT2 estimate is already running')
             if self._pending is not None and (self._pending['target'] != target or
-                    self._pending.get('target_mode', 'relative') != mode):
+                    self._pending['target_mode'] != mode):
                 raise ValueError('resume the unfinished ENPT2 plan with its original precision target')
             self._estimating = True
             try:
@@ -656,9 +544,8 @@ class ENPT2Session:
                 self._estimating = False
                 self._end_reporting()
 
-    def _fingerprint(self, *, _legacy=False):
-        digest = hashlib.sha256(b'adaptive-cached-stratified-prefix-v2' if _legacy
-                                else b'adaptive-cached-stratified-prefix-v3')
+    def _fingerprint(self):
+        digest = hashlib.sha256(b'adaptive-cached-stratified-prefix-v3')
         context = dict(self._op.basis_context)
         context.pop('generation', None)  # construction history is not physical identity
         digest.update(json.dumps(context, sort_keys=True).encode())
@@ -673,9 +560,8 @@ class ENPT2Session:
                 for block in np.nditer(array, flags=['external_loop', 'buffered', 'zerosize_ok'],
                         op_flags=['readonly'], order='C', buffersize=8192):
                     digest.update(block.tobytes())
-        numerical = (self._op.ecore, self.denominator_tol, self.eps2_deterministic)
-        if not _legacy:
-            numerical += (self.eps_variational, self.eps2_deterministic_ratio)
+        numerical = (self._op.ecore, self.denominator_tol, self.eps2_deterministic,
+                     self.eps_variational, self.eps2_deterministic_ratio)
         digest.update(str(numerical).encode())
         return digest.hexdigest()
 
@@ -734,21 +620,15 @@ class ENPT2Session:
         if not 0 <= _integer(metadata['seed'], 'checkpoint seed') < 2**64 or _integer(metadata['epoch'], 'checkpoint epoch') < 0:
             raise ValueError('invalid ENPT2 checkpoint seed or epoch')
         pending = metadata['pending']
-        sequential = policy.get('design') == 'sequential'
-        if pending is not None and not sequential:
-            # An unfinished pilot/terminal plan from the earlier planner: its
-            # exact leaves are kept (they are in 'known'); sampling restarts.
-            pending = None
-            metadata['stats']['checkpoint_discarded_plan'] = True
-        if sequential:
-            pilot_size = _integer(policy['pilot_size'], 'checkpoint pilot_size')
-            margin, growth = policy['sd_margin'], policy['growth']
-            if pilot_size < 2 or not np.isfinite([margin, growth]).all() or margin <= 0 or growth <= 1:
-                raise ValueError('invalid ENPT2 checkpoint sampling policy')
+        pilot_size = _integer(policy['pilot_size'], 'checkpoint pilot_size')
+        margin, growth = policy['sd_margin'], policy['growth']
+        if (policy['design'] != 'sequential' or pilot_size < 2 or not np.isfinite([margin, growth]).all()
+                or margin <= 0 or growth <= 1):
+            raise ValueError('invalid ENPT2 checkpoint sampling policy')
         if pending is not None:
             target = pending['target']
             if (pending.get('stage') != 'sequential' or not np.isfinite(target) or target < 0 or
-                    pending.get('target_mode', 'relative') not in ('relative', 'absolute')):
+                    pending['target_mode'] not in ('relative', 'absolute')):
                 raise ValueError('invalid ENPT2 checkpoint plan')
             groups, counts = pending['populations'], pending['counts']
             population = [i for group in groups for i in group]
@@ -760,13 +640,10 @@ class ENPT2Session:
                 raise ValueError('invalid ENPT2 checkpoint sampling support')
         rng = np.random.default_rng()
         rng.bit_generator.state = metadata['production_rng']
-        if 'fine_external_csfs' in saved:
-            counts = saved['fine_external_csfs']
-            if counts.shape != (B,) or counts.dtype != np.dtype(np.int64) or np.any(counts < -1):
-                raise ValueError('invalid ENPT2 checkpoint CSF counts')
-            self._fine_csfs = counts.copy()
-        elif self.eps2_deterministic != 0:
-            self._fine_csfs.fill(-1)
+        counts = saved['fine_external_csfs']
+        if counts.shape != (B,) or counts.dtype != np.dtype(np.int64) or np.any(counts < -1):
+            raise ValueError('invalid ENPT2 checkpoint CSF counts')
+        self._fine_csfs = counts.copy()
         rebuilt_minimum, rebuilt_positive, rebuilt_contributing = self._minimum, self._positive, self._contributing
         for name in ('known', 'fine', 'minimum', 'positive', 'contributing'):
             setattr(self, '_'+name, saved[name].copy())
@@ -778,10 +655,9 @@ class ENPT2Session:
         self._strata = [np.asarray(s, dtype=np.intp) for s in strata]
         self._rng, self._pending = rng, pending
         self._epoch, self._history, self.seed = metadata['epoch'], metadata['history'], metadata['seed']
-        if sequential:
-            self._pilot_size, self._sd_margin, self._growth = pilot_size, margin, growth
-            self._pilot_divisor = _integer(policy['pilot_divisor'], 'checkpoint pilot_divisor')
-            self._pilot_cap = _integer(policy['pilot_cap'], 'checkpoint pilot_cap')
+        self._pilot_size, self._sd_margin, self._growth = pilot_size, margin, growth
+        self._pilot_divisor = _integer(policy['pilot_divisor'], 'checkpoint pilot_divisor')
+        self._pilot_cap = _integer(policy['pilot_cap'], 'checkpoint pilot_cap')
         # Rebuilding currently repeats the deterministic pass. Account for that work
         # and its diagnostics; checkpoint restoration is not free preparation.
         fresh = dict(self.stats)

@@ -233,7 +233,7 @@ def save_hamiltonian(filename, ham, *, nelec=None):
     if nelec is not None:
         fields['nelec'] = nelec
     if ham.symmetry is not None:
-        fields.update(symmetry_version=1, point_group=ham.symmetry.group,
+        fields.update(point_group=ham.symmetry.group,
                       orbital_irreps=np.asarray(ham.symmetry.orbital_irreps, dtype=np.intp))
     np.savez(filename, **fields)
 
@@ -241,11 +241,11 @@ def save_hamiltonian(filename, ham, *, nelec=None):
 def load_hamiltonian(filename):
     """Read active integrals and the optional electron count from a snapshot."""
     with np.load(filename, allow_pickle=False) as data:
-        fields = {'symmetry_version', 'point_group', 'orbital_irreps'} & set(data.files)
+        fields = {'point_group', 'orbital_irreps'} & set(data.files)
         symmetry = None
         if fields:
-            if len(fields) != 3 or data['symmetry_version'].item() != 1:
-                raise ValueError('unsupported or incomplete snapshot symmetry metadata')
+            if len(fields) != 2:
+                raise ValueError('incomplete snapshot symmetry metadata')
             symmetry = PointGroup(data['point_group'].item(), data['orbital_irreps'])
         nelec = int(data['nelec']) if 'nelec' in data else None
         formats = {'two': Hamiltonian, 'packed_eri': PackedHamiltonian,
