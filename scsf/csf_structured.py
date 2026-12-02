@@ -284,24 +284,35 @@ class csf_structured_op:
         return self.enpt2(energies, coefficients, eps_variational=eps_variational, relative_error=relative_error,
                           absolute_error=absolute_error, seed=seed, progress=progress, _canonical=True)
 
-    def deterministic_enpt2(self, energies, coefficients, eps2, *, progress=False, _canonical=False):
+    def deterministic_enpt2(self, energies, coefficients, eps2, *, levels=None, progress=False, _canonical=False):
         """Screened ENPT2 from one deterministic pass at a fixed cutoff, without sampling.
 
         Couplings whose bound |H_ai c_i| falls below eps2 (hartree) are dropped
         for whole occupation pairs, as in the deterministic part of enpt2(). A
         positive eps2 therefore gives a biased correction with zero reported
         standard error and precision_status 'screened'; eps2=0 is exact PT2.
+
+        The same pass also accumulates E2 on a geometric grid of `levels`
+        thresholds eps2*sqrt(3)**j (default 12; 1 disables it) and extrapolates
+        to eps2 -> 0: see extrapolated_corrections and the empirical
+        extrapolation_uncertainties of the result.
         """
+        from .enpt2_extrapolation import DEFAULT_LEVELS, screening_grid
         eps2 = float(eps2)
         if not np.isfinite(eps2) or eps2 < 0:
             raise ValueError('eps2 must be finite and nonnegative')
+        levels = DEFAULT_LEVELS if levels is None else int(levels)
+        if levels < 1:
+            raise ValueError('levels must be positive')
+        grid = screening_grid(eps2, levels) if eps2 > 0 and levels > 1 else None
         with self._prefix_session(energies, coefficients, canonical=_canonical,
-                                  _eps2_deterministic=eps2, progress=progress) as session:
+                                  _eps2_deterministic=eps2, progress=progress, _levels=grid) as session:
             return session.screened_result()
 
-    def native_deterministic_enpt2(self, energies, coefficients, eps2, *, progress=False):
+    def native_deterministic_enpt2(self, energies, coefficients, eps2, *, levels=None, progress=False):
         """Fixed-cutoff screened ENPT2 with coefficient rows in native block order."""
-        return self.deterministic_enpt2(energies, coefficients, eps2, progress=progress, _canonical=True)
+        return self.deterministic_enpt2(energies, coefficients, eps2, levels=levels, progress=progress,
+                                        _canonical=True)
 
     def select_hci(self, weights, eps, *, selection_unit='csf', stop_growth_fraction=0.):
         """Grow with strict HCI using absolute native-row weights.

@@ -116,6 +116,10 @@ def build_parser():
     perturbation.add_argument('--enpt2-deterministic', type=float, metavar='EPS2',
                               help='screened deterministic ENPT2 only, dropping couplings below EPS2 hartree; '
                                    'no stochastic correction, so EPS2>0 is biased and 0 is exact (implies --enpt2)')
+    perturbation.add_argument('--enpt2-levels', type=int, default=12, metavar='N',
+                              help='with --enpt2-deterministic, also accumulate PT2 at N screening thresholds '
+                                   'EPS2*sqrt(3)**j in the same pass and extrapolate to EPS2 -> 0; 1 disables '
+                                   '(default: 12)')
     perturbation.add_argument('--enpt2-seed', type=int, default=0, help='sampling seed (default: 0)')
     perturbation.add_argument('--enpt2-checkpoint', type=Path,
                               help='save a prefix checkpoint here and resume it when present')
@@ -178,6 +182,8 @@ def configure_driver(args, parser):
         parser.error('--stop-growth-fraction must be in [0, 1]')
     if min(args.davidson_block_size, args.davidson_jd_iterations) < 0:
         parser.error('Davidson block size and JD iterations must be nonnegative')
+    if not 1 <= args.enpt2_levels <= 16:
+        parser.error('--enpt2-levels must be between 1 and 16')
     if args.enpt2_deterministic is not None:
         if not np.isfinite(args.enpt2_deterministic) or args.enpt2_deterministic < 0:
             parser.error('--enpt2-deterministic must be finite and nonnegative')
@@ -403,7 +409,7 @@ def run_hci(args, parser, started):
         try:
             if args.enpt2_deterministic is not None:
                 correction = op.native_deterministic_enpt2(energies, vectors, args.enpt2_deterministic,
-                                                           progress=not args.quiet)
+                                                           levels=args.enpt2_levels, progress=not args.quiet)
             elif args.enpt2_checkpoint is None:
                 correction = op.native_enpt2(energies, vectors, eps_variational=args.eps,
                     relative_error=args.enpt2_relative_error, absolute_error=args.enpt2_error,
@@ -426,6 +432,12 @@ def run_hci(args, parser, started):
             print(f'root={root} enpt2={delta:.12f} corrected_energy={correction.corrected_energies[root]:.12f} '
                   f'hartree enpt2_se={correction.standard_errors[root]:.6g} '
                   f'precision_status={correction.precision_status}')
+        if correction.extrapolated_corrections is not None:
+            for root, (delta, error) in enumerate(zip(correction.extrapolated_corrections,
+                                                      correction.extrapolation_uncertainties)):
+                print(f'root={root} enpt2_extrapolated={delta:.12f} '
+                      f'corrected_energy={correction.variational_energies[root]+delta:.12f} hartree '
+                      f'extrapolation_uncertainty={error:.6g} method={correction.extrapolation_methods[root]}')
         peak = correction.stats['peak_tracked_memory_bytes']
         peak_memory = max(peak_memory, peak)
         stats = correction.stats

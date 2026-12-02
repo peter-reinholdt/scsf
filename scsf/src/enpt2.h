@@ -32,6 +32,10 @@ struct Transfer {
 };
 
 struct Link {
+    // Source group in the low bits; with a screening grid the top four bits
+    // hold the coarsest level the pair passes (see Scratch::level_of).
+    static constexpr int level_shift=60;
+    static constexpr size_t source_mask=(size_t(1)<<level_shift)-1;
     size_t source;
     // Fingerprints only organize records; every candidate equality is checked
     // against its reconstructed occupation before amplitudes are combined.
@@ -123,13 +127,14 @@ void constrained_transfers(const Config &source,const OrbitalSymmetry &sym,
     if(nh==2 && fixed_holes[0]>fixed_holes[1])std::swap(fixed_holes[0],fixed_holes[1]);
     if(np==2 && fixed_particles[0]>fixed_particles[1])std::swap(fixed_particles[0],fixed_particles[1]);
     const auto free=[&](int p) {return !fixed || fixed[p]<0;};
-    if(!nh && !np)visit(Transfer{},false);
+    if(!nh && !np)visit(Transfer{},false,0.);
     const auto particles_for=[&](const std::array<int,2> &holes,int order) {
         const int q=holes[0],s=holes[1];
-        auto emit=[&](int p,int r,bool bounded) {
+        // bound is the ordered-table bound of a table-bounded move, else 0.
+        auto emit=[&](int p,int r,bool bounded,double bound=0.) {
             if(p==q || source[p]==2)return;
             if(order==2 && (p==s || r==q || r==s || source[r]>=(p==r ? 1 : 2)))return;
-            visit(Transfer{holes,{p,r},order},bounded);
+            visit(Transfer{holes,{p,r},order},bounded,bound);
         };
         if(order==1) {
             if(np==1) {
@@ -139,7 +144,7 @@ void constrained_transfers(const Config &source,const OrbitalSymmetry &sym,
                 auto [it,end]=ordered.bounds->ordered_singles(q,k);
                 for(;it!=end;++it) {
                     if(screen(it->bound))break;
-                    if(free(it->p))emit(it->p,0,true);
+                    if(free(it->p))emit(it->p,0,true,it->bound);
                 }
             } else {
                 same_irrep_orbitals(sym,k,q,[&](int p) {if(free(p))emit(p,0,false);});
@@ -157,7 +162,7 @@ void constrained_transfers(const Config &source,const OrbitalSymmetry &sym,
                 const int a=fixed_particles[0];
                 if(np==1 ? (it->p==a && free(it->r)) || (it->r==a && free(it->p))
                          : free(it->p) && free(it->r))
-                    emit(it->p,it->r,true);
+                    emit(it->p,it->r,true,it->bound);
             }
         } else if(np==1) {
             const int r=fixed_particles[0];
@@ -277,6 +282,10 @@ struct Context {
     int maximum_block_open,maximum_factor_input;
     bool block_screening;
     const std::vector<double> *occupation_fields=nullptr;
+    // Optional descending screening grid whose last entry is eps. A kept pair
+    // also counts towards every coarser threshold its bound passes, so one
+    // pass yields E2(levels[j]) for every j (multi-level deterministic sums).
+    std::vector<double> levels{};
 
     double connection_bound(const Config &source,const Occupation &key,const Transfer &move) const {
         const auto *bounds=ordered.bounds;
@@ -390,7 +399,7 @@ inline std::vector<Prefix> plan_prefixes(const Context &ctx,Workers &workers,siz
         for(int p=0;p<sampled_depth;++p)base+=cfg[ctx.sites[p]]*stride[ctx.sites[p]];
         const size_t source_cost=std::min(group.size(),large ? size_t(1024) : size_t(64));
         constrained_transfers(cfg,sym,nullptr,ctx.sites,0,ctx.ordered,ctx.weights[id],ctx.eps,
-            [&](const Transfer &move,bool bounded) {
+            [&](const Transfer &move,bool bounded,double) {
                 if(!move.order && group.block->complete())return;
                 if((!bounded || (ctx.block_screening && move.order==1)) &&
                    ctx.reject(cfg,group.block->key,move,ctx.weights[id]))return;
@@ -485,6 +494,8 @@ inline std::vector<Prefix> plan_prefixes(const Context &ctx,Workers &workers,siz
 struct LeafFull {};
 constexpr size_t radix_bins=256;
 constexpr size_t radix_levels=8;
+// Most screening levels one deterministic pass accumulates at once.
+constexpr size_t max_screen_levels=16;
 
 template<class Visit>
 void for_occupied(const Occupation &key,Visit visit) {
@@ -535,6 +546,55 @@ class Scratch {
     bool paths_ready_=false,amplitudes_ready_=false;
     std::vector<double> gathered_,intermediate_;
     std::vector<unsigned char> root_active_;
+    // Amplitude buffer offset of each root's level for the current pair, and
+    // per-task level energies (root-major, levels() each); null without levels.
+    std::vector<size_t> level_offset_;
+    Sum *level_out_=nullptr;
+    // Levels that received any pair in the current tile; other levels share
+    // the cumulative amplitude of the nearest coarser touched level.
+    std::uint32_t touched_levels_=0,pair_levels_=1;
+    std::array<unsigned char,max_screen_levels> touched_{};
+    size_t touched_count_=0,finest_level_=0;
+    std::array<double,8*max_screen_levels> level_tile_{};
+    // Tile terms at a touched level m < finest for root r.
+    void level_term(size_t row,size_t r,double d) {
+        const size_t stride=tile_*ctx_.roots;
+        for(size_t i=0;i+1<touched_count_;++i) {
+            const double c=amplitudes_[touched_[i]*stride+row*ctx_.roots+r];
+            level_tile_[r*max_screen_levels+i]+=(c/d)*c;
+        }
+    }
+    // Add one tile: level j takes the nearest touched level at or above it.
+    void flush_levels(size_t r,double finest) {
+        const size_t count=levels();
+        size_t i=0;double value=0.;
+        for(size_t j=0;j<count;++j) {
+            while(i<touched_count_ && touched_[i]<=j) {
+                value=i+1==touched_count_ ? finest : level_tile_[r*max_screen_levels+i];
+                ++i;
+            }
+            if(value!=0.)level_out_[r*count+j].add(value);
+        }
+    }
+    size_t levels() const {return ctx_.levels.size()>1 ? ctx_.levels.size() : 1;}
+    static constexpr size_t unknown_level=~size_t(0);
+    // screened(bound,w,levels[j],k) is product*(1+c) < levels[j]*(1-c) with
+    // product=bound*w; decided by one comparison away from a narrow band.
+    std::array<double,max_screen_levels> level_cut_{};
+    // Coarsest level (from `first`) whose threshold the pair passes.
+    size_t level_of(double bound,double weight,size_t first) const {
+        const size_t count=levels();
+        const double product=bound*weight;
+        size_t level=first;
+        while(level+1<count) {
+            const double cut=level_cut_[level];
+            const bool below=product<cut*(1.-1e-9) ? true
+                : product>cut*(1.+1e-9) ? false : screened(bound,weight,ctx_.levels[level],ctx_.primary.k);
+            if(!below)break;
+            ++level;
+        }
+        return level;
+    }
 
     static std::uint32_t fingerprint(const Occupation &key) {
         std::uint64_t value=0x9e3779b97f4a7c15ULL;
@@ -549,7 +609,7 @@ class Scratch {
         return packed_moves_ ? Transfer::unpack(link.move) : wide_moves_[link.move];
     }
     void restore_key(const Link &link,Occupation &key) const {
-        const auto &source=ctx_.primary.groups[link.source].block->key;
+        const auto &source=ctx_.primary.groups[link.source&Link::source_mask].block->key;
         key.first=source.first;
         std::copy(source.high.begin(),source.high.end(),key.high.begin());
         const auto transfer=move(link);
@@ -716,9 +776,17 @@ class Scratch {
         return reference_diagonal(row,rows,spin,stats);
     }
     void start_amplitudes(size_t rows) {
-        if(amplitudes_ready_)return;
-        std::fill_n(amplitudes_.data(),rows*ctx_.roots,0.);
-        amplitudes_ready_=true;
+        if(!amplitudes_ready_) {
+            touched_levels_=0;
+            amplitudes_ready_=true;
+        }
+        // Zero a level's buffer when the tile first writes to it; untouched
+        // levels are never read.
+        if(const std::uint32_t fresh=pair_levels_&~touched_levels_) {
+            for(size_t j=0;j<levels();++j)if(fresh>>j&1u)
+                std::fill_n(amplitudes_.data()+j*tile_*ctx_.roots,rows*ctx_.roots,0.);
+            touched_levels_|=fresh;
+        }
     }
     void prepare_paths(size_t rows,const SpinRanks &spin,Counts &stats) {
         if(paths_ready_)return;
@@ -770,7 +838,7 @@ class Scratch {
                     for(size_t j=factor.ptr[rank];j<factor.ptr[rank+1];++j)
                         value+=factor.data[j]*input[factor.indices[j]];
                 }
-                if constexpr(Tiled)output[row]+=scale*value;
+                if constexpr(Tiled)output[level_offset_[0]+row]+=scale*value;
                 else output[row]=value;
             }
             return;
@@ -783,7 +851,7 @@ class Scratch {
                 double value=0.;
                 for(size_t j=first;j<end;++j)
                     value+=factor.data[j]*input[factor.indices[j]*ctx_.roots+root];
-                auto &slot=output[row*ctx_.roots+root];
+                auto &slot=output[(Tiled ? level_offset_[root] : 0)+row*ctx_.roots+root];
                 if constexpr(Tiled)slot+=scale*value;
                 else slot=value;
             }
@@ -830,16 +898,36 @@ class Scratch {
         ++stats.block_contractions;
         return true;
     }
-    void contract(size_t source,const Transfer &move,size_t rows,const SpinRanks &target_spin,Counts &stats) {
+    void contract(size_t source,const Transfer &move,size_t rows,const SpinRanks &target_spin,Counts &stats,
+                  size_t generated_level=unknown_level) {
         if(diagonal_source_==no_row) {diagonal_source_=source;diagonal_transfer_=move;}
         const auto &group=ctx_.primary.groups[source];
         const auto &cfg=*group.cfg;
         const auto &spin=basis_.spin(group.block->open);
-        if(!root_active_.empty()) {
+        const size_t level_count=levels();
+        const bool per_root=!ctx_.root_weights.empty();
+        if(per_root || level_count>1) {
             const bool screened_pair=ctx_.eps && move.order;
-            const double upper=screened_pair ? ctx_.connection_bound(cfg,group.block->key,move) : 0.;
-            for(size_t r=0;r<ctx_.roots;++r)root_active_[r]=!screened_pair ||
-                !screened(upper,ctx_.root_weights[source*ctx_.roots+r],ctx_.eps,ctx_.primary.k);
+            // Single-root pairs carry the level generation decided; per-root
+            // weights (at most the generation weight) start from it.
+            const bool known=!per_root && generated_level!=unknown_level;
+            const double upper=screened_pair && !known ? ctx_.connection_bound(cfg,group.block->key,move) : 0.;
+            const size_t first=generated_level==unknown_level ? 0 : generated_level;
+            for(size_t r=0;r<ctx_.roots;++r) {
+                const double weight=per_root ? ctx_.root_weights[source*ctx_.roots+r] : ctx_.weights[source];
+                if(!root_active_.empty())root_active_[r]=!screened_pair || !screened(upper,weight,ctx_.eps,ctx_.primary.k);
+                if(level_count>1) {
+                    const size_t level=!screened_pair ? 0 : known ? generated_level : level_of(upper,weight,first);
+                    level_offset_[r]=std::min(level,level_count-1)*tile_*ctx_.roots;
+                }
+            }
+        }
+        // Levels this pair writes to; start_amplitudes() marks them touched.
+        pair_levels_=1;
+        if(level_count>1) {
+            pair_levels_=0;
+            for(size_t r=0;r<ctx_.roots;++r)
+                if(root_active_.empty() || root_active_[r])pair_levels_|=1u<<(level_offset_[r]/(tile_*ctx_.roots));
         }
         const bool bound=!ctx_.block_screening && ctx_.eps>0. && move.order && (group.size()>1 || rows>1);
         if(move.order) {
@@ -865,7 +953,7 @@ class Scratch {
                 for(size_t r=0;r<ctx_.roots;++r) {
                     const double product=element*c[r];
                     if(ctx_.block_screening ? (root_active_.empty() || root_active_[r]) : std::abs(product)>ctx_.eps)
-                        amplitudes_[row*ctx_.roots+r]+=product;
+                        amplitudes_[level_offset_[r]+row*ctx_.roots+r]+=product;
                 }
             }
         }
@@ -899,7 +987,7 @@ class Scratch {
         } else std::fill_n(h,rows,occupation_energy_);
         const size_t root_count=ctx_.roots;
         const double guard=ctx_.diagonal_guard;
-        const double *t=amplitudes_.data();
+        const double *t=amplitudes_.data()+finest_level_*tile_*root_count;
         struct Tile {double sum=0.,minimum=std::numeric_limits<double>::infinity();size_t positive=0,contributing=0;};
         std::array<Tile,8> local{};
         if(root_count>local.size())return false;
@@ -918,11 +1006,17 @@ class Scratch {
                 tile.positive+=d>0.;
                 ++tile.contributing;
                 tile.sum+=(a[r]/d)*a[r];
+                if(level_out_)level_term(row,r,d);
             }
             diagonals+=any;
         }
         for(size_t r=0;r<root_count;++r)safe&=std::isfinite(local[r].sum);
-        if(!safe)return false;
+        if(level_out_)for(size_t i=0;i<root_count*max_screen_levels;++i)safe&=std::isfinite(level_tile_[i]);
+        if(!safe) {
+            if(level_out_)std::fill_n(level_tile_.begin(),root_count*max_screen_levels,0.);
+            return false;
+        }
+        if(level_out_)for(size_t r=0;r<root_count;++r)flush_levels(r,local[r].sum);
         stats.diagonals+=diagonals;
         for(size_t r=0;r<root_count;++r) {
             if(!local[r].contributing)continue;
@@ -946,8 +1040,11 @@ class Scratch {
         }
         const size_t root_count=Single ? 1 : ctx_.roots;
         const double energy=Single ? ctx_.energies[0] : 0.;
+        const double *finest=amplitudes_.data()+finest_level_*tile_*ctx_.roots;
+        std::array<double,8*max_screen_levels> finest_tile{};
+        if(level_out_ && ctx_.roots>8)throw std::invalid_argument("ENPT2 screening levels support at most eight roots");
         for(size_t row=0;row<rows;++row) {
-            const auto *t=amplitudes_.data()+row*root_count;
+            const auto *t=finest+row*root_count;
             if constexpr(Single) {if(t[0]==0.)continue;}
             else if(std::all_of(t,t+root_count,[](double value){return value==0.;}))continue;
             const auto &path=paths_[row];
@@ -972,6 +1069,10 @@ class Scratch {
                 }
                 const double term=(t[r]/d)*t[r];
                 if(!std::isfinite(term))throw std::runtime_error("nonfinite ENPT2 energy term");
+                if(level_out_) {
+                    level_term(row,r,d);
+                    finest_tile[r]+=term;
+                }
                 auto &root=roots[r];
                 root.energy.add(term);
                 root.minimum=std::min(root.minimum,std::abs(d));
@@ -979,10 +1080,23 @@ class Scratch {
                 ++root.contributing;
             }
         }
+        if(level_out_)for(size_t r=0;r<root_count;++r)flush_levels(r,finest_tile[r]);
         if(timed_)stats.diagonal_apply_ns+=timing_stride*ns(started)-(stats.diagonal_prepare_ns-preparation_at_start);
     }
     void sum(size_t rows,const SpinRanks &spin,Root *roots,Counts &stats) {
         timed_=++timing_tick_%timing_stride==0;
+        // Touched level m then holds the numerator of every pair passing
+        // levels[m]; the last touched level holds the finest amplitudes.
+        const size_t stride=tile_*ctx_.roots;
+        touched_count_=0;
+        for(size_t j=0;j<levels();++j)if(touched_levels_>>j&1u)touched_[touched_count_++]=static_cast<unsigned char>(j);
+        finest_level_=touched_count_ ? touched_[touched_count_-1] : 0;
+        for(size_t i=1;i<touched_count_;++i) {
+            double *next=amplitudes_.data()+touched_[i]*stride;
+            const double *previous=amplitudes_.data()+touched_[i-1]*stride;
+            for(size_t n=0;n<rows*ctx_.roots;++n)next[n]+=previous[n];
+        }
+        if(level_out_)std::fill_n(level_tile_.begin(),std::min<size_t>(ctx_.roots,8)*max_screen_levels,0.);
         if(ctx_.roots==1)sum_impl<true>(rows,spin,roots,stats);
         else sum_impl<false>(rows,spin,roots,stats);
     }
@@ -1005,7 +1119,7 @@ class Scratch {
             if(!rows)break;
             stats.external_ranks+=rows;
             paths_ready_=amplitudes_ready_=false;
-            parents([&](size_t source,const Transfer &move) {contract(source,move,rows,*spin,stats);});
+            parents([&](size_t source,const Transfer &move,size_t level) {contract(source,move,rows,*spin,stats,level);});
             if(amplitudes_ready_)sum(rows,*spin,roots,stats);
         }
     }
@@ -1028,7 +1142,7 @@ class Scratch {
                     return;
                 }
                 if(first_tile)++stats.connections;
-                visit(id,move);
+                visit(id,move,unknown_level);
             });
             first_tile=false;
         });
@@ -1040,8 +1154,8 @@ public:
         :ctx_(ctx),basis_(*ctx.primary.native),capacity_(capacity),limbs_(limbs),tile_(tile),
          packed_moves_(ctx.primary.k<=Transfer::packed_orbitals),
          target_(ctx.primary.k),fixed_(ctx.primary.k),target_ranks_(tile),diagonals_(tile),paths_(tile),source_paths_(cached_paths),
-         amplitudes_(tile*ctx.roots),gathered_(block_rows*ctx.roots),intermediate_(block_rows*ctx.roots),
-         root_active_(ctx.root_weights.empty() ? 0 : ctx.roots) {
+         amplitudes_(max_screen_levels*tile*ctx.roots),gathered_(block_rows*ctx.roots),intermediate_(block_rows*ctx.roots),
+         root_active_(ctx.root_weights.empty() ? 0 : ctx.roots),level_offset_(ctx.roots,0) {
         key_.high.resize(limbs);
         candidate_.high.resize(limbs);
         comparison_.high.resize(limbs);
@@ -1052,7 +1166,7 @@ public:
     // Every accepted parent transfer of a prefix, in a fixed source order.
     // Generation and counting share it, so a count is never smaller than the
     // number of records that generation of the same prefix appends.
-    template<class Emit>
+    template<bool Levels=false,class Emit>
     void accepted_transfers(const unsigned char *digits,int depth,size_t &checks,size_t &visits,
                             size_t &rejected,Emit emit) {
         std::fill(fixed_.begin(),fixed_.end(),-1);
@@ -1066,15 +1180,30 @@ public:
             const auto &cfg=*group.cfg;
             constrained_transfers(cfg,basis_.symmetry(),fixed_.data(),ctx_.sites,depth,
                 ctx_.ordered,maximum,ctx_.eps,
-                [&](const Transfer &move,bool bounded) {
+                [&](const Transfer &move,bool bounded,double table_bound) {
                     ++visits;
                     if(!move.order && group.block->complete())return;
-                    if((!bounded || (ctx_.block_screening && move.order==1)) &&
-                       ctx_.reject(cfg,source_key,move,maximum)) {
-                        ++rejected;
-                        return;
+                    const bool checked=!bounded || (ctx_.block_screening && move.order==1);
+                    if constexpr(Levels) {
+                        // The bound generation screens with decides the level,
+                        // exactly as a separate pass at each threshold would.
+                        size_t level=0;
+                        if(ctx_.eps && move.order) {
+                            const double bound=checked ? ctx_.connection_bound(cfg,source_key,move) : table_bound;
+                            if(checked && screened(bound,maximum,ctx_.eps,ctx_.primary.k)) {
+                                ++rejected;
+                                return;
+                            }
+                            level=level_of(bound,maximum,0);
+                        }
+                        emit(id,group,move,level);
+                    } else {
+                        if(checked && ctx_.reject(cfg,source_key,move,maximum)) {
+                            ++rejected;
+                            return;
+                        }
+                        emit(id,group,move,size_t(0));
                     }
-                    emit(id,group,move);
                 });
         };
         if(ctx_.prefix_sources)ctx_.prefix_sources->compatible(digits,depth,generate);
@@ -1090,7 +1219,7 @@ public:
         bins.assign(bin_count,0);
         size_t total=0,checks=0,visits=0,rejected=0;
         accepted_transfers(digits,depth,checks,visits,rejected,
-            [&](size_t,const Primary::Group &group,const Transfer &move) {
+            [&](size_t,const Primary::Group &group,const Transfer &move,size_t) {
                 const auto &cfg=*group.cfg;
                 size_t code=0;
                 for(int l=0;l<levels;++l) {
@@ -1107,21 +1236,33 @@ public:
         return total;
     }
     size_t capacity() const {return capacity_;}
+    // Per-task level energies for the following process() calls, or none.
+    void set_level_output(Sum *out) {
+        level_out_=levels()>1 ? out : nullptr;
+        std::fill(level_offset_.begin(),level_offset_.end(),0);
+        pair_levels_=1;
+        const double c=512.*std::numeric_limits<double>::epsilon()*(ctx_.primary.k+1);
+        for(size_t j=0;j<levels();++j)level_cut_[j]=ctx_.levels.size()>1 ? ctx_.levels[j]*(1.-c)/(1.+c) : 0.;
+    }
     bool process(const unsigned char *digits,int depth,Root *roots,Counts &stats) {
         size_=0;
         auto started=Clock::now();
         size_t seen=0;
-        try {
-            accepted_transfers(digits,depth,seen,stats.visits,stats.screened,
-                [&](size_t id,const Primary::Group &group,const Transfer &move) {
+        const auto generate=[&](auto with_levels) {
+            accepted_transfers<decltype(with_levels)::value>(digits,depth,seen,stats.visits,stats.screened,
+                [&](size_t id,const Primary::Group &group,const Transfer &move,size_t level) {
                     // Copy limbs in place; the candidate's storage is preallocated.
                     const auto &source=group.block->key;
                     candidate_.first=source.first;
                     std::copy(source.high.begin(),source.high.end(),candidate_.high.begin());
                     candidate_.transfer(move.holes,move.particles,move.order);
                     const auto &spin=ctx_.spin[candidate_.singles()];
-                    if(spin && spin->size())append(id,move);
+                    if(spin && spin->size())append(id|(level<<Link::level_shift),move);
                 });
+        };
+        try {
+            if(levels()>1)generate(std::true_type{});
+            else generate(std::false_type{});
             stats.prefix_source_checks+=seen;
         } catch(const LeafFull &) {
             stats.prefix_source_checks+=seen;
@@ -1168,7 +1309,8 @@ public:
                     if(!(key_==comparison_))break;
                 }
                 evaluate(roots,stats,[&](auto visit) {
-                    for(size_t i=begin;i<end;++i)visit(links_[i].source,move(links_[i]));
+                    for(size_t i=begin;i<end;++i)
+                        visit(links_[i].source&Link::source_mask,move(links_[i]),links_[i].source>>Link::level_shift);
                 });
                 begin=end;
             }
@@ -1271,7 +1413,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     lane_bytes=checked_add(lane_bytes,(2*radix_bins+1)*sizeof(size_t));
     if(root_weight_count)lane_bytes=checked_add(lane_bytes,roots);
     const size_t rank_bytes=checked_add(path_bytes+sizeof(size_t)+sizeof(double),bytes_for(roots,
-        sizeof(double)));
+        max_screen_levels*sizeof(double)));
     const size_t move_bytes=k<=Transfer::packed_orbitals ? 0 : sizeof(Transfer);
     const size_t record_bytes=sizeof(Link)+move_bytes;
     const size_t task_bytes=checked_add(sizeof(Counts)+sizeof(Prefix)+sizeof(size_t),bytes_for(roots,sizeof(Root)));

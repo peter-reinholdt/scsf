@@ -9,6 +9,7 @@ import tempfile
 import numpy as np
 from .csf import _integer
 from .enpt2_progress import ProgressPrinter
+from .enpt2_extrapolation import extrapolate
 
 _EPS2_DETERMINISTIC_RATIO = 0.01
 
@@ -53,6 +54,13 @@ class ENPT2Result:
     external_csfs_per_leaf: np.ndarray | None = None
     deterministic_external_csfs_per_leaf: np.ndarray | None = None
     prefix_paths: tuple = ()
+    # Multi-level deterministic pass (screened_result with a screening grid):
+    # E2 per level (levels, roots) and its eps2 -> 0 extrapolation.
+    screening_levels: np.ndarray | None = None
+    level_corrections: np.ndarray | None = None
+    extrapolated_corrections: np.ndarray | None = None
+    extrapolation_uncertainties: np.ndarray | None = None
+    extrapolation_methods: tuple | None = None
 
 
     @property
@@ -122,7 +130,7 @@ class ENPT2Session:
     def __init__(self, op, energies, coefficients, *, seed=0, checkpoint=None,
                  canonical=False, eps_variational=None, progress=False, _eps2_deterministic=None, _paths=None,
                  _eps2_ratio=None,
-                 _leaf_limit=None):
+                 _leaf_limit=None, _levels=None):
         self._closed = True
         self._op = op
         if progress is True:
@@ -212,7 +220,8 @@ class ENPT2Session:
                     self._notify('preparing')
                 codes, deterministic, baseline = self._native.prepare_prefix_enpt2(
                     self._energies, coefficients, op.ecore, self.denominator_tol, self.eps2_deterministic,
-                    [] if _paths is None else _paths,leaf_limit)
+                    [] if _paths is None else _paths,leaf_limit,
+                    [] if _levels is None else [float(x) for x in _levels])
             except BaseException:
                 # An interrupt can arrive after native preparation committed but
                 # before Python receives its tuple. Release only our own context;
@@ -236,6 +245,11 @@ class ENPT2Session:
             self._deterministic_csfs = np.asarray(d_csfs, dtype=np.int64)
             self._fine_csfs = np.asarray(f_csfs, dtype=np.int64)
             self._fine_csfs[~self._known] = -1
+            levels, level_energies = self._native.prefix_enpt2_levels()
+            self._levels = np.asarray(levels, dtype=float)
+            self._level_energies = np.asarray(level_energies)  # (leaves, roots, levels)
+            self._extrapolation = (extrapolate(self._levels, self._level_energies.sum(axis=0).T)
+                                   if len(self._levels) else None)
             self._coefficients = coefficients
             _, production_seed = np.random.SeedSequence(self.seed).spawn(2)
             self._rng = np.random.default_rng(production_seed)
@@ -249,8 +263,12 @@ class ENPT2Session:
             self.stats['preparation_seconds'] = perf_counter()-started
             if saved is not None:
                 self._restore(saved)
+            extrapolated = {} if self._extrapolation is None else dict(
+                extrapolated_corrections=self._extrapolation.corrections.tolist(),
+                extrapolation_uncertainties=self._extrapolation.uncertainties.tolist(),
+                screening_levels=len(self._levels))
             self._notify('prepared', deterministic_corrections=self._baseline.tolist(),
-                         pass_seconds=self.stats.get('prefix_evaluation_ns', 0)/1e9)
+                         pass_seconds=self.stats.get('prefix_evaluation_ns', 0)/1e9, **extrapolated)
             self._end_reporting()
         except BaseException:
             self.close()
@@ -439,6 +457,15 @@ class ENPT2Session:
                 terminal_sample_prefixes=0,
                 diagnostics_scope='deterministic screened pass only',
                 **self._count_summary())
+            levels = {}
+            if self._extrapolation is not None:
+                x = self._extrapolation
+                levels = dict(screening_levels=self._levels.copy(),
+                    level_corrections=self._level_energies.sum(axis=0).T.copy(),
+                    extrapolated_corrections=x.corrections.copy(), extrapolation_uncertainties=x.uncertainties.copy(),
+                    extrapolation_methods=x.methods)
+                stats['extrapolation'] = dict(methods=list(x.methods), windows=list(x.windows),
+                                              screening_levels=self._levels.tolist())
             return ENPT2Result(self._energies.copy(), self._baseline.copy(), self._energies+self._baseline,
                 self._baseline.copy(), np.zeros(roots), np.zeros((roots, roots)),
                 'complete' if exact else 'screened', exact,
@@ -446,7 +473,7 @@ class ENPT2Session:
                 estimator_design='deterministic-screened-prefix',
                 external_csfs_per_leaf=self._fine_csfs.copy(),
                 deterministic_external_csfs_per_leaf=self._deterministic_csfs.copy(),
-                prefix_paths=self._paths)
+                prefix_paths=self._paths, **levels)
 
     def estimate(self, *, relative_error=None, absolute_error=None):
         """Sample leaves sequentially until the precision target is met.

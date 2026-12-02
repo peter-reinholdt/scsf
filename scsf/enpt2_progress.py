@@ -84,6 +84,9 @@ class ProgressPrinter:
         self._print(f"  deterministic PT2 = {format_energies(event['deterministic_corrections'])}  "
                     f"[{timing}{event['leaf_population']:,} leaves, "
                     f"{event['deterministic_external_csfs']:.3g} external CSFs]")
+        if 'extrapolated_corrections' in event:
+            self._print(f"  extrapolated to eps2 -> 0 from {event['screening_levels']} screening levels: PT2 = "
+                        f"{format_energies(event['extrapolated_corrections'], event['extrapolation_uncertainties'])}")
 
     def _target(self, event):
         relative, absolute = event.get('relative_error'), event.get('absolute_error')

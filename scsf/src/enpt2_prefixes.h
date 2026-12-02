@@ -32,6 +32,9 @@ class PrefixEngine {
     size_t budget_,reservation_,leaf_limit_;
     std::vector<Leaf> leaves_;
     std::vector<Root> deterministic_;
+    // Deterministic pass at every level of an optional screening grid:
+    // leaf-major, then root, then level (descending thresholds).
+    std::vector<double> levels_,level_energies_;
     std::vector<size_t> deterministic_csfs_,fine_csfs_;
     PrefixProgress *progress_;
     // These bound metadata and planning work, not occupation depth. A digit
@@ -160,7 +163,8 @@ public:
     }
     static size_t reservation(const Primary &primary,size_t roots,size_t workers,size_t leaf_limit=default_leaf_limit) {
         validate_leaf_limit(leaf_limit);
-        const size_t lane=checked_add(sizeof(Counts)+2*sizeof(size_t)+sizeof(Leaf)+2*size_t(primary.k)+1,bytes_for(roots,sizeof(Root)));
+        const size_t lane=checked_add(sizeof(Counts)+2*sizeof(size_t)+sizeof(Leaf)+2*size_t(primary.k)+1,
+            bytes_for(roots,sizeof(Root)+max_screen_levels*sizeof(Sum)));
         const size_t tasks=task_capacity(leaf_limit,workers);
         const size_t index=PrefixSources::reservation(std::min(primary.k,8),primary.groups.size());
         const size_t census=checked_add(bytes_for(primary.groups.size(),sizeof(double)),
@@ -173,14 +177,23 @@ public:
         const size_t counting=bytes_for(workers,checked_add(bytes_for(2*bins+2,sizeof(size_t)),
             bytes_for(bins,checked_add(2*size_t(primary.k),4*sizeof(void*)+2*sizeof(double)))));
         return checked_add(checked_add(covariance,counting),checked_add(sizeof(PrefixEngine),checked_add(bytes_for(tasks,lane),
-            checked_add(bytes_for(leaf_limit,checked_add(2*size_t(primary.k)+256,bytes_for(roots,128))),
+            checked_add(bytes_for(leaf_limit,checked_add(2*size_t(primary.k)+256,
+                bytes_for(roots,128+max_screen_levels*(sizeof(Sum)+sizeof(double))))),
                         checked_add(index,census)))));
+    }
+    static void validate_levels(const std::vector<double> &levels,double eps) {
+        if(levels.empty())return;
+        bool valid=levels.size()>=2 && levels.size()<=max_screen_levels && levels.back()==eps && eps>0.;
+        for(size_t j=0;j<levels.size();++j)
+            valid=valid && std::isfinite(levels[j]) && (!j || levels[j]<levels[j-1]);
+        if(!valid)throw std::invalid_argument("ENPT2 screening levels must be 2-16 decreasing thresholds ending at eps2");
     }
     PrefixEngine(std::shared_ptr<PrefixContext> core,HCITransferBounds *bounds,double eps2_deterministic,
                  size_t budget,size_t reserved,PrefixProgress *progress,const std::vector<std::string> &saved={},
-                 size_t leaf_limit=default_leaf_limit)
+                 size_t leaf_limit=default_leaf_limit,const std::vector<double> &levels={})
         :core_(std::move(core)),bounds_(bounds),budget_(budget),reservation_(reserved),leaf_limit_(leaf_limit),
-         progress_(progress),stats(core_->stats) {
+         levels_(levels),progress_(progress),stats(core_->stats) {
+        validate_levels(levels_,eps2_deterministic);
         memory_left(budget_,checked_add(core_->stats.at("workspace_bytes"),reservation_),"ENPT2 prefix context");
         index_=std::make_unique<PrefixSources>(std::min(core_->primary_.k,8),core_->primary_,
             core_->weights_,core_->sites_,core_->sources_);
@@ -222,7 +235,7 @@ public:
         stats["minimum_prefix_depth"]=shallow;stats["maximum_prefix_depth"]=deep;
         std::vector<size_t> ids(paths.size());std::iota(ids.begin(),ids.end(),0);
         fine_csfs_.resize(paths.size());
-        deterministic_=run(ids,eps2_deterministic,&deterministic_csfs_);
+        deterministic_=run(ids,eps2_deterministic,&deterministic_csfs_,levels_,&level_energies_);
         if(!eps2_deterministic)fine_csfs_=deterministic_csfs_;
     }
     std::vector<double> profile() const {
@@ -231,6 +244,8 @@ public:
         return values;
     }
     const std::vector<size_t> &deterministic_csfs() const {return deterministic_csfs_;}
+    const std::vector<double> &levels() const {return levels_;}
+    const std::vector<double> &level_energies() const {return level_energies_;}
     const std::vector<size_t> &fine_csfs() const {return fine_csfs_;}
     std::vector<Root> deterministic_roots() const {return reduce(deterministic_);}
     std::pair<std::vector<double>,std::vector<Root>> evaluate(const std::vector<size_t> &ids) {
@@ -260,13 +275,18 @@ private:
         for(size_t i=0;i<values.size();++i)result[i%roots].merge(values[i]);
         return result;
     }
-    std::vector<Root> run(const std::vector<size_t> &ids,double eps,std::vector<size_t> *csfs=nullptr) {
+    std::vector<Root> run(const std::vector<size_t> &ids,double eps,std::vector<size_t> *csfs=nullptr,
+                          const std::vector<double> &levels={},std::vector<double> *level_energies=nullptr) {
         const auto started=Clock::now();
         progress_->begin(ids.size());
         struct Finish {PrefixProgress *p;~Finish(){p->running=false;}} finish{progress_};
         const bool observing=progress_->enabled.load();
         const size_t roots=core_->ctx_->roots,active=core_->active_,k=core_->primary_.k;
         core_->ctx_->eps=eps;
+        validate_levels(levels,eps);
+        core_->ctx_->levels=levels;
+        struct ClearLevels {Context *c;~ClearLevels(){c->levels.clear();}} clear_levels{core_->ctx_.get()};
+        const size_t level_count=levels.size();
         core_->ctx_->ordered={bounds_,eps && bounds_ && bounds_->ordered_double_count()!=0,
             eps && bounds_ && bounds_->ordered_single_count()!=0};
         const auto planning=Clock::now();
@@ -304,6 +324,7 @@ private:
             if(first)throw std::logic_error("invalid execution prefix");
         }
         std::vector<Root> partial(plan.size()*roots),result(ids.size()*roots);
+        std::vector<Sum> partial_levels(plan.size()*roots*level_count);
         std::vector<Counts> counts(plan.size());
         std::stable_sort(plan.begin(),plan.end(),[](const Task &a,const Task &b){return a.cost>b.cost;});
         std::vector<std::atomic<size_t>> remaining(observing ? ids.size() : 0);
@@ -315,6 +336,7 @@ private:
         const size_t planning_ns=ns(planning);
         core_->workers_.run(plan.size(),[&](size_t task,size_t worker) {
             const auto &prefix=plan[task];auto &scratch=*core_->scratch_[worker];
+            scratch.set_level_output(level_count ? partial_levels.data()+task*roots*level_count : nullptr);
             auto &count=counts[task];
             const size_t fit=scratch.capacity()-scratch.capacity()/4;
             // Work stack of (digits, count-first). A prefix that overflows its
@@ -385,6 +407,16 @@ private:
             if(csfs)(*csfs)[plan[task].owner]=checked_add((*csfs)[plan[task].owner],counts[task].external_ranks);
         }
         for(const auto &r:result)if(!std::isfinite(r.energy.total()))throw std::runtime_error("nonfinite ENPT2 prefix contribution");
+        if(level_energies) {
+            std::vector<Sum> merged(ids.size()*roots*level_count);
+            for(size_t task=0;task<plan.size();++task)for(size_t i=0;i<roots*level_count;++i)
+                merged[plan[task].owner*roots*level_count+i].add(partial_levels[task*roots*level_count+i].total());
+            level_energies->resize(merged.size());
+            for(size_t i=0;i<merged.size();++i) {
+                (*level_energies)[i]=merged[i].total();
+                if(!std::isfinite((*level_energies)[i]))throw std::runtime_error("nonfinite ENPT2 level contribution");
+            }
+        }
         stats["execution_planning_ns"]+=planning_ns;
         stats["prefix_evaluation_ns"]+=ns(started);stats["prefix_evaluations"]+=ids.size();stats["execution_tasks"]+=plan.size();
         stats["transfer_visits"]+=total.visits;stats["connection_records"]+=total.connections;

@@ -98,6 +98,12 @@ positive `EPS2` is biased and reports `precision_status=screened` with zero
 standard error; `EPS2=0` is exact. It excludes `--enpt2-relative-error` and
 `--enpt2-checkpoint`. The Python equivalents are `op.deterministic_enpt2(energies,
 vectors, eps2)` and `native_deterministic_enpt2`.
+The same pass also sums E2 on `--enpt2-levels N` thresholds (default 12, spaced
+by sqrt(3), finest = `EPS2`; `1` disables) at about 10-15% extra cost, and
+extrapolates them to `EPS2 -> 0` by fitting the decaying steps (log-normal
+tail model). The driver prints `enpt2_extrapolated`, the corrected energy, an
+empirical `extrapolation_uncertainty` (an estimate, not a bound) and the method;
+with no settled tail (`none`/`geometric-bound`) the estimate is the finest level.
 The driver reports corrections, standard errors and a precision status. During
 ENPT2 it prints the deterministic pass, then one line per sampling round with
 the running `PT2 = value ± error`, and a heartbeat whose interval grows from
