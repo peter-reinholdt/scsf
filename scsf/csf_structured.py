@@ -260,15 +260,15 @@ class csf_structured_op:
 
         relative_error (default 0.002) bounds sigma/abs(PT2); absolute_error
         bounds sigma in hartree. Give at most one; zero requests an exact census.
-        precision_status reports complete, target_met, precision_miss or
-        unresolved_zero_variance. Pass total variational energies including
-        ecore and normalized vectors. The deterministic cutoff starts at
-        0.01*eps_variational and may be refined after the pilot; omit
-        eps_variational only when the operator retains the threshold from HCI
-        selection, or when requesting exact PT2. Exact requests bypass the
-        screened baseline. progress=True prints stage updates and native work
-        counters; a callable receives progress dictionaries without changing
-        the sampling plan.
+        Leaves are sampled sequentially until 1.5*sigma meets the target for
+        every root; precision_status is target_met, or complete when every leaf
+        is exact. Pass total variational energies including ecore and
+        normalized vectors. The deterministic cutoff is start_ratio(target) *
+        eps_variational; omit eps_variational only when the operator retains
+        the threshold from HCI selection, or when requesting exact PT2. Exact
+        requests bypass the screened baseline. progress=True prints stage
+        updates and native work counters; a callable receives progress
+        dictionaries without changing the sample.
         """
         from .enpt2_prefix import _target, start_ratio
         mode, target = _target(relative_error, absolute_error)

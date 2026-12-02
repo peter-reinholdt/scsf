@@ -43,7 +43,7 @@ def test_fine_counts_are_unique_external_csfs_per_leaf_and_not_per_root():
         np.testing.assert_array_equal(session.external_csfs_per_leaf,counts)
 
 
-def test_progress_preserves_sample_rng_and_covariance_and_labels_pilot_diagnostic():
+def test_progress_preserves_sample_rng_and_covariance_and_reports_rounds():
     rng = np.random.default_rng(3)
     deterministic = -np.exp(np.linspace(-4,0,240))[:,None]
     fine = deterministic*(1+rng.normal(0,.1,(240,1)))
@@ -55,26 +55,29 @@ def test_progress_preserves_sample_rng_and_covariance_and_labels_pilot_diagnosti
     np.testing.assert_array_equal(result.corrections,expected.corrections)
     np.testing.assert_array_equal(result.covariance,expected.covariance)
     assert observed._rng.bit_generator.state == reference._rng.bit_generator.state
-    pilot=next(event for event in events if event['phase']=='pilot_complete')
-    assert pilot['diagnostics_only']
-    assert events[-1]['phase']=='complete'
+    rounds=[event for event in events if event['phase']=='round']
+    assert rounds and rounds[-1]['stop'] and not any(event['stop'] for event in rounds[:-1])
+    assert [event['sampling_round'] for event in rounds] == list(range(1, len(rounds)+1))
+    np.testing.assert_allclose(rounds[-1]['partial_corrections'], result.corrections, rtol=0, atol=1e-15)
+    assert events[-1]['phase']=='complete' and events[-1]['rounds'] == len(rounds)
     for event in events:
-        if event['phase'] not in ('pilot_complete','complete'):
+        if event['phase']!='complete':
             assert 'corrections' not in event and 'standard_errors' not in event
 
 
-def test_callback_interruption_keeps_fixed_terminal_plan_for_resume():
+def test_callback_interruption_keeps_sequential_progress_for_resume():
     c = -np.linspace(.1,1,180)[:,None]
     f = c*(1+np.random.default_rng(6).normal(0,.2,c.shape))
     session=PopulationSession(c,f,23)
     def interrupt(event):
-        if event['phase']=='terminal_plan':
+        if event['phase']=='round':
             raise KeyboardInterrupt
     session._progress=interrupt
     with pytest.raises(KeyboardInterrupt):session.estimate(relative_error=.03)
-    selected=session._pending['selected']
-    assert session._pending['stage']=='terminal' and not session._pending['done']
+    assert session._pending['stage']=='sequential' and session._pending['done']
     session._progress=None
+    with pytest.raises(ValueError, match='original precision target'):
+        session.estimate(relative_error=.05)
     result=session.estimate(relative_error=.03)
     expected=PopulationSession(c,f,23).estimate(relative_error=.03)
     np.testing.assert_array_equal(result.corrections,expected.corrections)
@@ -130,30 +133,3 @@ def test_older_checkpoint_without_counts_keeps_cached_energies_and_unknown_count
         np.testing.assert_array_equal(result.corrections,expected.corrections)
         assert result.stats['fine_external_csfs'] == 0
         assert result.stats['unknown_fine_leaf_counts'] == len(result.prefix_paths)
-
-
-def test_running_estimates_are_labelled_and_end_at_the_final_result():
-    import scsf
-    from .reference.oracle import random_hamiltonian
-    ham = random_hamiltonian(8, seed=71)
-    labels = list(basis(8, 8, 0))[::5]
-    c = np.random.default_rng(4).normal(size=len(labels)); c /= np.linalg.norm(c)
-    op = scsf.csf_structured_op(ham, basis(8, 8, 0, labels), nthreads=2)
-    events = []
-    with op.prepare_enpt2(-80., c, eps_variational=1e-2, seed=5, progress=events.append) as session:
-        session._adaptive_cutoff = False
-        result = session.estimate(relative_error=.01)
-    with op.prepare_enpt2(-80., c, eps_variational=1e-2, seed=5) as quiet:
-        quiet._adaptive_cutoff = False
-        reference = quiet.estimate(relative_error=.01)
-    np.testing.assert_array_equal(result.corrections, reference.corrections)
-    np.testing.assert_array_equal(result.covariance, reference.covariance)
-    partial = [e for e in events if e['phase'] == 'terminal_progress' and 'partial_corrections' in e]
-    assert partial, 'terminal batches report running estimates'
-    for event in events:
-        if event['phase'] not in ('pilot_complete', 'complete'):
-            assert 'corrections' not in event and 'standard_errors' not in event
-    last = partial[-1]
-    assert last['selected_completed'] == last['selected_total']
-    np.testing.assert_allclose(last['partial_corrections'], result.corrections, rtol=0, atol=1e-15)
-    np.testing.assert_allclose(last['partial_standard_errors'], result.standard_errors, rtol=0, atol=1e-15)

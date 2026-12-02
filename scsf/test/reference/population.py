@@ -9,7 +9,7 @@ class PopulationSession(ENPT2Session):
     """Exercise the actual controller, replacing only physical leaf evaluation.
 
     `conditional_variance` holds the exact finite-population variance of the
-    terminal design, for comparison with the reported covariance.
+    current (finally the stopping) design, for comparison with the reported covariance.
     """
     def __init__(self, deterministic, fine, seed):
         self._population = np.asarray(fine)
@@ -34,14 +34,17 @@ class PopulationSession(ENPT2Session):
         pass
 
     def _evaluate_pending(self):
-        p = self._pending
-        if p['stage'] == 'terminal':
-            self.conditional_variance.fill(0.)
-            for population, selected in zip(p['populations'], p['selected']):
-                N, n = len(population), len(selected)
-                if N > n:
-                    delta = self._population[population]-self._deterministic[population]
-                    self.conditional_variance += N*(N-n)/n*delta.var(axis=0, ddof=1)
-        for selected in p['selected']:
-            self._fine[selected] = self._population[selected]
-            p['done'].extend(selected)
+        pending = self._pending
+        populations, selected = self._sample()
+        # Exact finite-population variance of the current design, per root.
+        self.conditional_variance.fill(0.)
+        for population, chosen in zip(populations, selected):
+            N, n = len(population), len(chosen)
+            if 1 < n < N:
+                delta = self._population[population]-self._deterministic[population]
+                self.conditional_variance += N*(N-n)/n*delta.var(axis=0, ddof=1)
+        done = set(pending['done'])
+        for chosen in selected:
+            new = [i for i in chosen.tolist() if i not in done]
+            self._fine[new] = self._population[new]
+            pending['done'].extend(new)

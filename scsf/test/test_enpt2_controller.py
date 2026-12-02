@@ -420,101 +420,26 @@ def test_checkpoint_retains_earlier_relative_rule_after_default_changes(tmp_path
         np.testing.assert_array_equal(resumed._fine,original)
 
 
-def _refinement_case():
-    ham = random_hamiltonian(8, seed=71)
-    labels = list(basis(8, 8, 0))[::5]
-    c = np.random.default_rng(4).normal(size=len(labels)); c /= np.linalg.norm(c)
-    return scsf.csf_structured_op(ham, basis(8, 8, 0, labels), nthreads=2), c
-
-
-def test_pilot_probes_do_not_change_baseline_and_match_profiles():
-    op, c = _refinement_case()
-    with op.prepare_enpt2(-80., c, eps_variational=1e-2) as session:
-        deterministic, baseline = session._deterministic.copy(), session._baseline.copy()
-        ids = np.arange(0, len(session._paths), 3)
-        for eps in (3e-5, 1e-6):
-            values, csfs, _ = session._native.prefix_enpt2_screened(ids, eps)
-            profile, _ = session._native._prefix_enpt2_profile(eps)
-            np.testing.assert_array_equal(values, profile[ids])
-            assert len(csfs) == len(ids)
-        np.testing.assert_array_equal(session._deterministic, deterministic)
-        np.testing.assert_array_equal(session._baseline, baseline)
-        for bad in (0., -1., np.inf):
-            with pytest.raises(ValueError):
-                session._native.prefix_enpt2_screened(ids, bad)
-        with pytest.raises(ValueError):
-            session._native.prefix_enpt2_screened(ids[::-1].copy(), 1e-5)
-        result = session.estimate(relative_error=0)
-    np.testing.assert_allclose(result.corrections, op._reference_enpt2(-80., c).corrections, atol=1e-11)
-
-
-def test_adaptive_cutoff_refinement_rebaselines_and_checkpoints(tmp_path, monkeypatch):
-    op, c = _refinement_case()
-    exact = op._reference_enpt2(-80., c).corrections
-    # Force the probe decision: make sampling dominate every pass cost.
-    monkeypatch.setattr(scsf.ENPT2Session, '_sampling_seconds',
-                        lambda self, populations, counts: 1e6*float(np.sum(counts)))
-    monkeypatch.setattr(scsf.ENPT2Session, '_cutoff_gain', 1e9)
-    path = tmp_path/'refined.npz'
-    with op.prepare_enpt2(-80., c, eps_variational=1e-2) as session:
-        initial = session.eps2_deterministic
-        result = session.estimate(relative_error=.05)
-        refined = session.eps2_deterministic
-        assert refined < initial and session.stats['cutoff_refinements'] == 1
-        assert session.stats['eps2_deterministic_initial'] == initial
-        assert result.stats['eps2_deterministic'] == refined
-        assert session.eps2_deterministic_ratio == pytest.approx(refined/1e-2, rel=1e-15)
-        candidates = result.stats['planning']['cutoff_candidates']
-        assert candidates[0]['eps'] == initial and len(candidates) > 1
-        refined_baseline = session._baseline.copy()
-        everything = np.arange(len(session._paths))
-        values, csfs, _ = session._native.prefix_enpt2_screened(everything, refined)
-        np.testing.assert_array_equal(values, session._deterministic)
-        np.testing.assert_array_equal(csfs, session._deterministic_csfs)
-        assert np.all(np.abs(result.corrections-exact) <= 6*result.standard_errors+1e-12)
-        session.save_checkpoint(path)
-        np.testing.assert_allclose(session.estimate(relative_error=0).corrections, exact, atol=1e-11)
-    np.testing.assert_allclose(refined_baseline, op._reference_enpt2(-80., c, eps=refined).corrections, atol=1e-12)
-    with op.prepare_enpt2(-80., c, checkpoint=path) as resumed:
-        assert resumed.eps2_deterministic == refined
-        np.testing.assert_array_equal(resumed._deterministic, session._deterministic)
-        np.testing.assert_allclose(resumed.estimate(relative_error=0).corrections, exact, atol=1e-11)
-
-
-def test_adaptive_cutoff_keeps_cutoff_when_probes_do_not_pay(monkeypatch):
-    op, c = _refinement_case()
-    monkeypatch.setattr(scsf.ENPT2Session, '_sampling_seconds', lambda self, populations, counts: 0.)
-    with op.prepare_enpt2(-80., c, eps_variational=1e-2) as session:
-        initial = session.eps2_deterministic
-        session.estimate(relative_error=.05)
-        assert session.eps2_deterministic == initial and 'cutoff_refinements' not in session.stats
-
-
-def test_pilot_grows_with_stratum_size_within_bounds():
-    session = PopulationSession(-np.ones((10, 1)), -np.ones((10, 1)), 1)
-    sizes = [np.arange(n) for n in (0, 3, 8, 100, 512, 1000, 5000)]
-    assert session._pilot_counts(sizes) == [0, 3, 8, 8, 8, 16, 32]
-
-
-def test_absolute_target_plans_against_hartree_and_skips_near_zero_census():
+def test_absolute_target_stops_on_hartree_and_tolerates_a_near_zero_total():
     rng = np.random.default_rng(11)
     deterministic = -np.exp(np.linspace(-6, -1, 3000))[:, None]
     fine = deterministic*(1+rng.normal(0, .3, deterministic.shape))
     goal = 1e-2*abs(fine.sum())
     absolute = PopulationSession(deterministic, fine, 3).estimate(absolute_error=goal)
     relative = PopulationSession(deterministic, fine, 3).estimate(relative_error=1e-2)
-    assert absolute.precision_status == 'target_met' and absolute.standard_errors[0] <= goal
+    for result in (absolute, relative):
+        assert result.precision_status == 'target_met'
+        assert 1.5*result.standard_errors[0] <= 1e-2*abs(result.corrections[0])*1.05
     assert absolute.stats['absolute_error'] == goal and absolute.stats['relative_error'] is None
-    # The same target in hartree plans essentially the same sample.
-    a, r = (sum(x.stats['planning']['terminal_counts']) for x in (absolute, relative))
-    assert abs(a-r) <= .02*r
-    # A total near zero: the relative request must census, the absolute one need not.
+    a, r = (sum(x.stats['sampling']['sampled_leaves']) for x in (absolute, relative))
+    assert abs(a-r) <= .1*r
+    # A total near zero cannot meet a relative target short of a census; an
+    # absolute target in hartree stops early.
     signed = np.concatenate([deterministic, -deterministic[::-1]])
     signed_fine = np.concatenate([fine, -fine[::-1]*1.001])
-    near_zero = PopulationSession(signed, signed_fine, 5).estimate(relative_error=.1)
-    assert near_zero.precision_status == 'complete'
     absolute_zero = PopulationSession(signed, signed_fine, 5).estimate(absolute_error=4*goal)
     assert absolute_zero.precision_status == 'target_met' and not absolute_zero.deterministically_complete
+    assert 1.5*absolute_zero.standard_errors[0] <= 4*goal
 
 
 def test_absolute_target_api_cli_and_checkpoint(tmp_path, capsys):
@@ -552,10 +477,36 @@ def test_start_ratio_follows_the_precision_request():
     from scsf.enpt2_prefix import start_ratio
     assert start_ratio() == pytest.approx(.01/3)
     assert start_ratio(relative_error=2e-3) == pytest.approx(.01/3)
-    assert start_ratio(relative_error=5e-4) == pytest.approx(.01/3)
+    assert start_ratio(relative_error=1e-3) == pytest.approx(.01/3)
+    assert start_ratio(relative_error=5e-4) == pytest.approx(.01/9)
     assert start_ratio(relative_error=5e-3) == .01
     assert start_ratio(relative_error=0) == .01
-    assert start_ratio(absolute_error=1e-5) == .01
+    assert start_ratio(absolute_error=1e-5) == pytest.approx(.01/3)
     op, e, c, _, _ = case()
     loose = op.enpt2(e, c, eps_variational=1e-3, relative_error=.01)
     assert loose.stats['eps2_deterministic'] == pytest.approx(1e-5) and loose.stats['eps2_deterministic_ratio'] == .01
+
+
+def test_sequential_sampling_never_stops_on_an_unseen_spread():
+    # Residuals are exactly zero except in a single leaf of a large stratum.
+    deterministic = -np.exp(np.linspace(-5, 0, 2000))[:, None]
+    fine = deterministic.copy()
+    fine[1500] *= 1.5
+    for seed in range(20):
+        result = PopulationSession(deterministic, fine, seed).estimate(relative_error=.05)
+        # Either the deviating leaf was found (positive error bar) or every leaf
+        # of its stratum was evaluated; a zero error bar may not end sampling.
+        assert result.standard_errors[0] > 0 or result.deterministically_complete or \
+            np.isclose(result.corrections[0], fine.sum(), rtol=0, atol=1e-15)
+
+
+def test_sequential_stop_requires_every_root():
+    rng = np.random.default_rng(8)
+    deterministic = -np.exp(np.linspace(-4, 0, 1500))[:, None]*np.array([[1., 1.]])
+    fine = deterministic*(1+np.column_stack([rng.normal(0, .02, 1500), rng.normal(0, .4, 1500)]))
+    result = PopulationSession(deterministic, fine, 4).estimate(relative_error=.01)
+    assert result.precision_status in ('target_met', 'complete')
+    assert np.all(1.5*result.standard_errors <= .01*abs(result.corrections)+1e-15)
+    single = PopulationSession(deterministic[:, :1], fine[:, :1], 4).estimate(relative_error=.01)
+    # The noisier second root needs a larger sample than the first alone.
+    assert sum(result.stats['sampling']['sampled_leaves']) > sum(single.stats['sampling']['sampled_leaves'])

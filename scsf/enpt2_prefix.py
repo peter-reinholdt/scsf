@@ -12,22 +12,23 @@ from .csf import _integer
 from .enpt2_progress import ProgressPrinter
 
 _EPS2_DETERMINISTIC_RATIO = 0.01
-# Tight relative targets start one ladder step finer. On ozone/aug-cc-pVTZ at
-# 0.002 a single first pass at 0.01/3 beat the 0.01 start plus refinement by
-# 15-19%; on benzene/cc-pVDZ, where 0.01 is optimal, it cost about 6 s (36%).
-_TIGHT_RELATIVE_TARGET = 2e-3
-_TIGHT_START_RATIO = _EPS2_DETERMINISTIC_RATIO/3
 
 
 def start_ratio(relative_error=None, absolute_error=None):
-    """Initial eps2_deterministic/eps_variational for a precision request.
+    """eps2_deterministic/eps_variational for a precision request.
 
-    Absolute targets keep the default: PT2's size, and hence how tight the
-    request is, is unknown before the first pass.
+    Tighter relative targets screen one or two ladder steps finer: 0.01 for
+    tau >= 0.005, 0.01/3 for 0.001 <= tau < 0.005, 0.01/9 below. Offline, this
+    matched or beat probing the cutoff after a pilot on ozone/aug-cc-pVTZ and
+    benzene/cc-pVDZ at all three tested targets. Absolute targets, whose
+    tightness relative to PT2 is unknown before the pass, use 0.01/3.
     """
     mode, target = _target(relative_error, absolute_error)
-    tight = mode == 'relative' and 0 < target <= _TIGHT_RELATIVE_TARGET
-    return _TIGHT_START_RATIO if tight else _EPS2_DETERMINISTIC_RATIO
+    if mode == 'absolute':
+        return _EPS2_DETERMINISTIC_RATIO/3
+    if target == 0 or target >= 5e-3:
+        return _EPS2_DETERMINISTIC_RATIO
+    return _EPS2_DETERMINISTIC_RATIO/(3 if target >= 1e-3 else 9)
 _STRATA = 8
 # Calibrated 2026-12-01 with count-then-split and the adaptive cutoff: 8192
 # leaves beat 2048 on benzene (-14%) and ozone/aug-cc-pVTZ (-6%, 3 seeds);
@@ -133,14 +134,16 @@ def _reduce(deterministic, fine, known, design):
 class ENPT2Session:
     """Zero-cutoff ENPT2 with a frozen adaptive occupation-prefix population.
 
-    A bounded pilot chooses a fresh terminal sample (or a census) before seeing
-    its outcomes. The relative-error request is an estimated one-sigma target,
-    not an actual-error guarantee. A missed target is returned explicitly.
-    Complete physical leaf energies are cached. Successive results share this
-    cache and must not be averaged as independent measurements.
-    eps2_deterministic is 0.01 times eps_variational. The selection threshold
-    comes from the last HCI selection or an explicit eps_variational argument.
-    Integrals must remain unchanged until close().
+    A screened deterministic pass covers every leaf. Sequential stratified
+    sampling then evaluates leaves exactly, in a fixed random order within
+    each stratum and in rounds that grow by half, until the margin-scaled
+    standard error meets the target or every leaf is exact. The target is an
+    estimated one-sigma bound, not an actual-error guarantee. Complete leaf
+    energies are cached; successive results share this cache and must not be
+    averaged as independent measurements. eps2_deterministic is a ratio of
+    eps_variational (0.01 by default; see start_ratio). The selection
+    threshold comes from the last HCI selection or an explicit
+    eps_variational argument. Integrals must remain unchanged until close().
     """
     def __init__(self, op, energies, coefficients, *, seed=0, checkpoint=None,
                  canonical=False, eps_variational=None, progress=False, _eps2_deterministic=None, _paths=None,
@@ -266,14 +269,8 @@ class ENPT2Session:
             self._deterministic_csfs = np.asarray(d_csfs, dtype=np.int64)
             self._fine_csfs = np.asarray(f_csfs, dtype=np.int64)
             self._fine_csfs[~self._known] = -1
-            self._fine_seconds, self._fine_timed_csfs, self._fine_work = 0., 0, 0
-            self._pass_seconds = self.stats.get('prefix_evaluation_ns', 0)/1e9
-            self._pass_work = sum(self.stats.get(k, 0) for k in self._work_counters)
-            self._deterministic_positive = self._positive.copy()
-            self._deterministic_contributing = self._contributing.copy()
             self._coefficients = coefficients
-            pilot_seed, production_seed = np.random.SeedSequence(self.seed).spawn(2)
-            self._pilot_rng = np.random.default_rng(pilot_seed)
+            _, production_seed = np.random.SeedSequence(self.seed).spawn(2)
             self._rng = np.random.default_rng(production_seed)
             self._pending = None
             self._history = []
@@ -300,7 +297,7 @@ class ENPT2Session:
                     saved['metadata'] = np.array(json.dumps(metadata))
                 self._restore(saved)
             self._notify('prepared', deterministic_corrections=self._baseline.tolist(),
-                         pass_seconds=self._pass_seconds)
+                         pass_seconds=self.stats.get('prefix_evaluation_ns', 0)/1e9)
             self._end_reporting()
         except BaseException:
             self.close()
@@ -365,8 +362,9 @@ class ENPT2Session:
             pending = self._pending
             if pending is not None:
                 mask[pending['done']] = True
-                event.update(selected_total=sum(map(len, pending['selected'])),
-                             selected_completed=len(pending['done']))
+                event.update(selected_total=int(sum(pending['counts'])), selected_completed=len(pending['done']),
+                             sampling_population=int(sum(map(len, pending['populations']))),
+                             sampling_round=int(pending['rounds'])+1)
             event.update(leaf_population=len(mask), completed_fine_leaves=int(mask.sum()),
                          completed_fine_corrections=self._fine[mask].sum(axis=0).tolist())
         event.update(details)
@@ -402,9 +400,7 @@ class ENPT2Session:
                 minimum, positive, contributing = self._minimum, self._positive, self._contributing
                 stats = dict(self.stats)
                 if len(ids):
-                    tick = perf_counter()
                     values, (_, m, p, c, native_stats) = self._native.prefix_enpt2_evaluate(ids)
-                    self._fine_seconds += perf_counter()-tick
                     fine[ids] = values
                     minimum = np.minimum(minimum, m)
                     positive = positive+p
@@ -434,7 +430,6 @@ class ENPT2Session:
                 if len(ids):
                     _, counts = self._native.prefix_enpt2_csfs()
                     self._fine_csfs[ids] = np.asarray(counts, dtype=np.int64)[ids]
-                    self._fine_timed_csfs += int(self._fine_csfs[ids].sum())
                 self._minimum, self._positive, self._contributing = minimum, positive, contributing
                 self.stats = stats
                 self._epoch += 1
@@ -445,306 +440,85 @@ class ENPT2Session:
             finally:
                 self._estimating = False
 
+    # Sequential stratified sampling. The first round has today's pilot size
+    # per stratum; each later round raises the total by _growth, shared in
+    # proportion to stratum size. Sampling stops at the first round where
+    # _sd_margin*sigma meets the target for every root. Offline, a margin of
+    # 1.5 met the true target in every tested case; 1.0 did not.
     _pilot_size = 8
     _pilot_divisor = 64
     _pilot_cap = 32
-    _sd_margin = 2.
-    _census_fraction = .8
-    _near_zero_sigmas = 3.
+    _sd_margin = 1.5
+    _growth = 1.5
 
     def _pilot_counts(self, populations):
-        """Pilot leaves per stratum: at least _pilot_size, growing as N_h/64 up to 32.
-
-        Large frontiers make strata large; eight leaves then misjudge the
-        stratum variance. Offline (benzene, 8,192 leaves) the scaled pilot raised
-        true-SE target attainment from 90-95% to 100% at unchanged modelled cost:
-        pilot leaves are exact and also serve the final estimate.
-        """
-        divisor, cap = getattr(self, '_pilot_divisor', 64), getattr(self, '_pilot_cap', 32)
+        """First-round leaves per stratum: max(8, min(32, ceil(N_h/64))), capped by N_h."""
+        divisor, cap = self._pilot_divisor, self._pilot_cap
         return [min(len(p), max(self._pilot_size, min(cap, -(-len(p)//divisor)))) for p in populations]
 
     def _start_plan(self, target, mode='relative'):
-        populations = [s[~self._known[s]] for s in self._strata]
-        sizes = self._pilot_counts(populations)
-        if target == 0 or not any(len(p) > n for p, n in zip(populations, sizes)):
-            selected, stage = populations, 'terminal'
-        else:
-            selected = [self._pilot_rng.choice(p, n, replace=False) for p, n in zip(populations, sizes)]
-            stage = 'pilot'
-        self._pending = dict(stage=stage, target=target, target_mode=mode,
-            populations=[p.tolist() for p in populations], selected=[p.tolist() for p in selected],
-            done=[], planning={})
+        # One random order per stratum, fixed for the whole plan; the sample is
+        # always a prefix of it, so samples of successive rounds are nested.
+        populations = [self._rng.permutation(s[~self._known[s]]) for s in self._strata]
+        counts = [len(p) for p in populations] if target == 0 else self._pilot_counts(populations)
+        self._pending = dict(stage='sequential', target=target, target_mode=mode, rounds=0,
+            populations=[p.tolist() for p in populations], counts=[int(n) for n in counts], done=[])
 
-    def _plan(self, selected, sizes, residual, prediction=None):
-        """Population-proportional terminal counts from pilot residuals.
-
-        residual[s] is fine minus deterministic for the pilot leaves of each
-        stratum. A supplied prediction (of the total correction) is kept, so
-        candidate deterministic cutoffs are planned against the same target.
-        """
-        means, variances = [], []
-        for s in selected:
-            d = residual[s]
-            means.append(d.mean(axis=0) if len(s) else np.zeros(len(self._energies)))
-            variances.append(d.var(axis=0, ddof=1) if len(s) > 1 else np.zeros(len(self._energies)))
-        means, variances = np.asarray(means), np.asarray(variances)
-        pilot_variance = np.sum(sizes[:, None]**2*variances/np.maximum(1, [len(s) for s in selected])[:, None], axis=0)
-        # Unresolved zero pilot variance does not certify a zero tail: census
-        # that stratum. A sign-uncertain/near-zero total uses a full census.
-        forced = (sizes <= 2) | np.any(variances <= 0, axis=1)
-        relative = self._pending.get('target_mode', 'relative') == 'relative'
-        # A relative target is ill-defined for a sign-uncertain total; an
-        # absolute target in hartree does not need that census.
-        if relative and np.any(abs(prediction) <= self._near_zero_sigmas*np.sqrt(pilot_variance)):
-            forced[:] = True
-        counts = np.where(forced, sizes, np.minimum(sizes, 2))
-        # Keep the tested population-proportional allocation, with a monotone
-        # integer schedule. Pilot variances only choose the overall budget.
-        target2 = ((self._pending['target']*abs(prediction))**2 if relative
-                   else np.full_like(prediction, self._pending['target']**2))
-        def predicted_variance():
-            return np.sum((sizes*(sizes-counts)/np.maximum(counts, 1))[:, None]*variances, axis=0)
-        while np.any(self._sd_margin**2*predicted_variance() > target2) and np.any(counts < sizes):
-            h = np.argmax(np.where(counts < sizes, sizes/(counts+1), -1))
-            counts[h] += 1
-        # Choose exact completion before the terminal draw if little work would
-        # be saved. This is a planning decision, never an observed-SE fallback.
-        if counts.sum() >= self._census_fraction*sizes.sum():
-            counts = sizes.copy()
-        return counts, np.sqrt(predicted_variance()), means
-
-    _adaptive_cutoff = True
-    _work_counters = ('generation_worker_ns', 'sort_worker_ns', 'contraction_worker_ns', 'count_worker_ns')
-    _cutoff_step = 3.
-    _cutoff_levels = 4
-    _cutoff_gain = .9
-
-    def _fine_cost_model(self, pilot, weight):
-        """Predicted fine CSFs of every leaf from its deterministic CSF count.
-
-        A stratum-weighted ratio estimator: fine CSFs per deterministic CSF of
-        the pilot, weighted by N_h/n_h, times each leaf's known deterministic
-        count. Leaves without deterministic CSFs take the pilot mean of such
-        leaves (usually zero). Offline on ozone/aug-cc-pVTZ it is unbiased with
-        about 13% spread; a log-scale power law was 50% high.
-        """
-        d = self._deterministic_csfs.astype(float)
-        f, dp, w = self._fine_csfs[pilot].astype(float), d[pilot], weight[pilot]
-        zero = f[dp == 0]
-        zero_cost = zero.mean() if len(zero) else 0.
-        denominator = float(np.dot(w, dp))
-        if denominator <= 0:
-            return np.full(len(d), f.mean() if len(f) else 0.)
-        return np.where(d > 0, float(np.dot(w, f))/denominator*d, zero_cost)
-
-    def _sampling_seconds(self, populations, counts):
-        """Predicted fine time of a terminal allocation over its populations.
-
-        Native worker time per fine CSF comes from the pilot. It is converted
-        to wall time with the parallel efficiency of the complete deterministic
-        pass: small pilot batches run far less efficiently than terminal ones.
-        """
-        if self._fine_work > 0 and self._pass_work > 0:
-            rate = self._fine_work/max(1, self._fine_timed_csfs)*self._pass_seconds/self._pass_work
-        else:
-            rate = self._fine_seconds/max(1, self._fine_timed_csfs)
-        cost = [self._predicted_fine[p].mean() if len(p) else 0. for p in populations]
-        return rate*float(np.dot(counts, cost))
-
-    def _choose_cutoff(self, selected, populations, sizes, counts, prediction):
-        """Refine the deterministic cutoff when pilot probes predict a net gain.
-
-        Candidate cutoffs eps/3, eps/9, ... are evaluated on the pilot leaves
-        only. A candidate pass costs the measured pass time, scaled by the
-        stratum-weighted pilot ratio of screened CSFs and by the measured
-        growth of native work per screened CSF. Its pilot residuals plan the
-        terminal allocation under the unchanged strata and target; per-leaf
-        fine costs are predicted from deterministic CSF counts. The current
-        pass is already paid for.
-        """
-        if self._fine_seconds <= 0 or self._pass_seconds <= 0:
-            return False  # no timing information from this process to plan with
-        pilot = np.sort(np.concatenate(selected))
-        weight = np.zeros(len(self._paths))
-        for stratum, chosen in zip(self._strata, selected):
-            if len(chosen):
-                weight[chosen] = len(stratum)/len(chosen)
-        self._predicted_fine = self._fine_cost_model(pilot, weight)
-        current = self.eps2_deterministic
-        best = dict(eps=current, total=self._sampling_seconds(populations, counts), pass_seconds=0.)
-        candidates = [dict(eps=current, sampling_seconds=best['total'], pass_seconds=0.)]
-        eps, previous = current, self._pass_seconds
-        if 2*previous >= best['total']:
-            self.stats['cutoff_candidates'] = candidates
-            self._notify('cutoff_choice', candidates=candidates, chosen=current, probe_seconds=0.)
-            return False  # even an optimistic finer pass cannot pay for itself
-        probe_seconds = 0.
-        self._notify('cutoff_probing', pilot_leaves=len(pilot))
-        def probe(cutoff):
-            nonlocal probe_seconds
-            before = dict(self._native_snapshot)
-            tick = perf_counter()
-            values, csfs, native_stats = self._native.prefix_enpt2_screened(pilot, cutoff)
-            probe_seconds += perf_counter()-tick
-            work = sum(native_stats.get(key, 0)-before.get(key, 0) for key in self._work_counters)
-            self._record_native(native_stats)
-            return np.asarray(values), np.asarray(csfs, dtype=float), work
-        _, base_csfs, base_work = probe(current)
-        base_rate = base_work/max(base_csfs.sum(), 1.)
-        base_weighted = float(np.dot(weight[pilot], base_csfs))
-        for _ in range(self._cutoff_levels):
-            eps /= self._cutoff_step
-            if 2*previous >= best['total']:
-                break  # even an optimistic next pass cannot pay for itself
-            values, csfs, work = probe(eps)
-            # Stratum-weighted ratio of screened CSFs (about 8-11% spread
-            # offline, versus 20% for an expansion estimate), times the
-            # measured growth of native work per screened CSF.
-            growth = (work/max(csfs.sum(), 1.))/base_rate if base_rate > 0 else 1.
-            seconds = (self._pass_seconds*growth*float(np.dot(weight[pilot], csfs))/base_weighted
-                       if base_weighted > 0 else self._pass_seconds*work/max(base_work, 1))
-            residual = np.zeros_like(self._fine)
-            residual[pilot] = self._fine[pilot]-values
-            trial, _, _ = self._plan(selected, sizes, residual, prediction)
-            sampling = self._sampling_seconds(populations, trial)
-            candidates.append(dict(eps=eps, sampling_seconds=sampling, pass_seconds=seconds))
-            if seconds+sampling < self._cutoff_gain*best['total']:
-                best = dict(eps=eps, total=seconds+sampling, pass_seconds=seconds)
-            # Keep probing while an optimistic finer pass could still pay: a
-            # plan that is census-bound at several cutoffs need not improve at
-            # the first step even when a finer one wins.
-            previous = seconds
-        self.stats['cutoff_probe_seconds'] = self.stats.get('cutoff_probe_seconds', 0.)+probe_seconds
-        self.stats['cutoff_candidates'] = candidates
-        self._notify('cutoff_choice', candidates=candidates, chosen=best['eps'], probe_seconds=probe_seconds)
-        if best['eps'] != current:
-            self._notify('rebaselining', eps2_deterministic=best['eps'])
-            self._rebaseline(best['eps'])
-        return best['eps'] != current
-
-    def _rebaseline(self, eps):
-        tick = perf_counter()
-        profile, (baseline, minimum, positive, contributing, native_stats) = self._native.prefix_enpt2_rebaseline(eps)
-        self._record_native(native_stats)
-        seconds = perf_counter()-tick
-        # Replace the deterministic diagnostics; fine-leaf diagnostics remain.
-        self._minimum = np.minimum(self._minimum, minimum)
-        self._positive = self._positive-self._deterministic_positive+positive
-        self._contributing = self._contributing-self._deterministic_contributing+contributing
-        self._deterministic_positive, self._deterministic_contributing = positive, contributing
-        self._deterministic = np.asarray(profile)
-        self._baseline = np.asarray(baseline)
-        self._deterministic.flags.writeable = self._baseline.flags.writeable = False
-        self._fine[~self._known] = self._deterministic[~self._known]
-        d_csfs, _ = self._native.prefix_enpt2_csfs()
-        self._deterministic_csfs = np.asarray(d_csfs, dtype=np.int64)
-        self.stats.setdefault('eps2_deterministic_initial', self.eps2_deterministic)
-        self.stats['cutoff_refinements'] = self.stats.get('cutoff_refinements', 0)+1
-        self.stats['rebaseline_seconds'] = self.stats.get('rebaseline_seconds', 0.)+seconds
-        self.eps2_deterministic = eps
-        if self.eps2_deterministic_ratio is not None:
-            self.eps2_deterministic_ratio = eps/self.eps_variational
-        self.stats.update(eps2_deterministic=eps, eps2_deterministic_ratio=self.eps2_deterministic_ratio)
-        self._pass_seconds = seconds
-        self._identity = self._fingerprint()
-        self._notify('rebaselined', eps2_deterministic=eps, deterministic_corrections=self._baseline.tolist(),
-                     pass_seconds=seconds)
-
-    def _finish_pilot(self):
+    def _sample(self):
         pending = self._pending
-        selected = [np.asarray(p, dtype=np.intp) for p in pending['selected']]
-        # Promote complete pilot blocks before defining the terminal population.
-        known = self._known.copy()
-        for s in selected:
-            known[s] = True
-        populations = [s[~known[s]] for s in self._strata]
-        sizes = np.array([len(s) for s in populations])
-        residual = self._fine-self._deterministic
-        means = [residual[s].mean(axis=0) if len(s) else np.zeros(len(self._energies)) for s in selected]
-        prediction = (self._deterministic.sum(axis=0)+residual[known].sum(axis=0)+sizes@np.asarray(means))
-        counts, standard_errors, _ = self._plan(selected, sizes, residual, prediction)
-        refined = False
-        if (self._adaptive_cutoff and pending['target'] > 0 and self.eps2_deterministic_ratio is not None
-                and (self.eps2_deterministic or 0) > 0):
-            self._known = known  # pilot leaves are exact at every cutoff
-            refined = self._choose_cutoff(selected, populations, sizes, counts, prediction)
-        if refined:
-            residual = self._fine-self._deterministic
-            counts, standard_errors, _ = self._plan(selected, sizes, residual, prediction)
-        selected = [self._rng.choice(p, n, replace=False) for p, n in zip(populations, counts)]
-        planning = dict(pilot_prefixes=sum(len(s) for s in pending['selected']),
-                        predicted_correction=prediction.tolist(),
-                        predicted_standard_errors=standard_errors.tolist(),
-                        terminal_counts=counts.tolist(), terminal_populations=sizes.tolist(),
-                        eps2_deterministic=self.eps2_deterministic)
-        if 'cutoff_candidates' in self.stats:
-            planning['cutoff_candidates'] = self.stats['cutoff_candidates']
-        self._known = known
-        self._pending = dict(stage='terminal', target=pending['target'],
-            target_mode=pending.get('target_mode', 'relative'),
-            populations=[p.tolist() for p in populations], selected=[p.tolist() for p in selected],
-            done=[], planning=planning)
+        populations = [np.asarray(p, dtype=np.intp) for p in pending['populations']]
+        return populations, [p[:n] for p, n in zip(populations, pending['counts'])]
+
+    def _unresolved(self, populations, selected):
+        """Strata whose sampled residuals show no spread are not trusted to be exact."""
+        unresolved = []
+        for h, (population, chosen) in enumerate(zip(populations, selected)):
+            if len(chosen) < len(population):
+                residual = self._fine[chosen]-self._deterministic[chosen]
+                if len(chosen) < 2 or np.all(np.ptp(residual, axis=0) == 0):
+                    unresolved.append(h)
+        return unresolved
+
+    def _grow(self, unresolved, everywhere=True):
+        """Next round: raise the total by _growth in proportion to stratum size and
+        double the spread-free strata; if only those block the stop, finish them."""
+        pending = self._pending
+        sizes = np.array([len(p) for p in pending['populations']])
+        counts = np.array(pending['counts'])
+        total = sizes.sum()
+        grown = counts.copy()
+        if everywhere:
+            goal = min(total, int(np.ceil(self._growth*counts.sum())))
+            grown = np.minimum(sizes, np.maximum(counts, np.ceil(goal*sizes/total).astype(int)))
+        for h in unresolved:
+            # Once the error criterion holds, a stratum whose every sampled
+            # residual is identical is finished outright rather than doubled
+            # round by round; such leaves are cheap and rarely change the estimate.
+            grown[h] = sizes[h] if not everywhere else min(sizes[h], max(grown[h], 2*counts[h]))
+        pending['counts'] = [int(n) for n in grown]
+        pending['rounds'] += 1
 
     def _evaluate_pending(self):
+        """Evaluate the leaves of the current round not yet evaluated, in native batches."""
         pending = self._pending
-        ids = np.sort(np.concatenate([np.asarray(s, dtype=np.intp) for s in pending['selected']]))
-        remaining = ids[~np.isin(ids, pending['done'])]
-        # Evaluate the planned sample in a seeded random order, so completed
-        # leaves are a random subset of every stratum's sample and partial
-        # estimates are meaningful. The order has its own generator: neither
-        # the sampling RNG nor any final value depends on it.
-        order = np.random.default_rng([self.seed, self._epoch, len(ids), 0x5c5f]).permutation(len(ids))
-        position = np.empty(len(ids), dtype=np.intp)
-        position[order] = np.arange(len(ids))
-        remaining = remaining[np.argsort(position[np.searchsorted(ids, remaining)], kind='stable')]
+        done = set(pending['done'])
+        _, selected = self._sample()
+        ids = np.sort(np.asarray([i for chosen in selected for i in chosen.tolist() if i not in done], dtype=np.intp))
         # Each native call is an atomic completed-block barrier. Pending work
         # stays outside the starting deterministic cache until the plan commits.
-        # About eight barriers per stage give regular partial estimates.
-        active = int(self.stats.get('active_workers', 1))
-        chunk = max(32, min(16*active, max(4*active, -(-len(remaining)//8))))
-        for first in range(0, len(remaining), chunk):
-            batch = np.sort(remaining[first:first+chunk])
-            tick = perf_counter()
-            before = dict(self._native_snapshot)
+        chunk = max(32, 16*int(self.stats.get('active_workers', 1)))
+        for first in range(0, len(ids), chunk):
+            batch = ids[first:first+chunk]
             values, (_, m, p, c, native_stats) = self._native.prefix_enpt2_evaluate(batch)
-            self._fine_seconds += perf_counter()-tick
-            self._fine_work += sum(native_stats.get(k, 0)-before.get(k, 0) for k in self._work_counters)
             self._fine[batch] = values
             _, counts = self._native.prefix_enpt2_csfs()
             self._fine_csfs[batch] = np.asarray(counts, dtype=np.int64)[batch]
-            self._fine_timed_csfs += int(self._fine_csfs[batch].sum())
             pending['done'].extend(batch.tolist())
             self._minimum = np.minimum(self._minimum, m)
             self._positive = self._positive+p
             self._contributing = self._contributing+c
             self._record_native(native_stats)
-            if getattr(self, '_progress', None) is not None:
-                partial = self._partial_estimate()
-                self._notify(pending['stage']+'_progress', **({} if partial is None else dict(
-                    partial_corrections=partial[0].tolist(), partial_standard_errors=partial[1].tolist())))
-
-    def _partial_estimate(self):
-        """Stratified estimate from the completed part of the pending sample.
-
-        Completed leaves are a random subset of each stratum's planned sample,
-        hence themselves a simple random sample. Reported only once every
-        stratum with planned draws has at least min(2, planned) completed.
-        """
-        pending = self._pending
-        done = np.zeros(len(self._known), dtype=bool)
-        done[pending['done']] = True
-        selected = []
-        for chosen in pending['selected']:
-            chosen = np.asarray(chosen, dtype=np.intp)
-            finished = chosen[done[chosen]] if len(chosen) else chosen
-            if len(finished) < min(2, len(chosen)):
-                return None
-            selected.append(finished)
-        populations = [np.asarray(p, dtype=np.intp) for p in pending['populations']]
-        correction, covariance = _reduce(self._deterministic, self._fine, self._known, (populations, selected))
-        if all(len(f) == len(p) for f, p in zip(selected, populations)):
-            covariance = np.zeros_like(covariance)
-        return correction, np.sqrt(np.maximum(0., np.diag(covariance)))
+            self._notify('sampling_progress')
 
     def _record_native(self, native_stats):
         counters = ('prefix_evaluation_ns', 'prefix_evaluations', 'execution_tasks', 'transfer_visits',
@@ -787,14 +561,15 @@ class ENPT2Session:
                 prefix_paths=self._paths)
 
     def estimate(self, *, relative_error=None, absolute_error=None):
-        """Return one fixed terminal estimate and its measured precision status.
+        """Sample leaves sequentially until the precision target is met.
 
         With relative_error (default 0.002) every root must satisfy
-        sigma/abs(PT2) <= relative_error; with absolute_error (hartree) every
-        root must satisfy sigma <= absolute_error. Give at most one; zero
-        requests a complete zero-cutoff census. Interrupted calls retain the
-        selected experiment; call again with the same target to resume, or
-        save_checkpoint() and restore it with prepare_enpt2(checkpoint=...).
+        margin*sigma <= relative_error*abs(PT2); with absolute_error (hartree),
+        margin*sigma <= absolute_error, where margin is 1.5. Give at most one;
+        zero requests a complete zero-cutoff census. precision_status is
+        'target_met', or 'complete' when every leaf ended up exact. Interrupted
+        calls keep their progress; call again with the same target to resume,
+        or save_checkpoint() and restore it with prepare_enpt2(checkpoint=...).
         """
         mode, target = _target(relative_error, absolute_error)
         with self._op._growth_lock:
@@ -810,47 +585,52 @@ class ENPT2Session:
                 if self._pending is None:
                     self._start_plan(target, mode)
                 request = {mode+'_error': target}
-                self._notify(self._pending['stage']+'_start', **request)
-                self._evaluate_pending()
-                if self._pending['stage'] == 'pilot':
-                    if getattr(self, '_progress', None) is not None:
-                        pilot_design = tuple([np.asarray(s, dtype=np.intp) for s in self._pending[key]]
-                                             for key in ('populations', 'selected'))
-                        pilot_value, pilot_cov = _reduce(self._deterministic, self._fine, self._known, pilot_design)
-                        self._notify('pilot_complete', corrections=pilot_value.tolist(),
-                            standard_errors=np.sqrt(np.maximum(0., np.diag(pilot_cov))).tolist(), diagnostics_only=True)
-                    self._finish_pilot()
-                    self._notify('terminal_plan', planning=self._pending['planning'], **request)
+                self._notify('sampling_start', strata=len(self._strata), sd_margin=self._sd_margin, **request)
+                while True:
                     self._evaluate_pending()
+                    populations, selected = self._sample()
+                    correction, covariance = _reduce(self._deterministic, self._fine, self._known,
+                                                     (populations, selected))
+                    if not np.isfinite(correction).all() or not np.isfinite(covariance).all():
+                        raise FloatingPointError('nonfinite ENPT2 prefix statistics')
+                    se = np.sqrt(np.maximum(0., np.diag(covariance)))
+                    exhausted = all(len(c) == len(p) for c, p in zip(selected, populations))
+                    goal = target*abs(correction) if mode == 'relative' else np.full_like(se, target)
+                    unresolved = [] if exhausted else self._unresolved(populations, selected)
+                    within = target > 0 and bool(np.all(self._sd_margin*se <= goal))
+                    met = within and not unresolved
+                    self._notify('round', partial_corrections=correction.tolist(),
+                                 partial_standard_errors=([0.]*len(se) if exhausted else se.tolist()),
+                                 stop=bool(met or exhausted), **request)
+                    if met or exhausted:
+                        break
+                    # Spread-free strata alone grow without enlarging the rest.
+                    self._grow(unresolved, everywhere=not within)
                 pending = self._pending
-                design = tuple([np.asarray(s, dtype=np.intp) for s in pending[key]]
-                               for key in ('populations', 'selected'))
-                correction, covariance = _reduce(self._deterministic, self._fine, self._known, design)
                 known = self._known.copy()
-                for s in design[1]:
-                    known[s] = True
+                for chosen in selected:
+                    known[chosen] = True
                 complete = bool(known.all())
                 if complete:
                     correction = self._fine.sum(axis=0)
                     covariance.fill(0.)
-                if not np.isfinite(correction).all() or not np.isfinite(covariance).all():
-                    raise FloatingPointError('nonfinite ENPT2 prefix statistics')
                 se = np.sqrt(np.maximum(0., np.diag(covariance)))
                 ratios = np.divide(se, abs(correction), out=np.full_like(se, np.inf), where=correction != 0)
                 if complete:
                     ratios.fill(0.)
-                met = np.all(ratios <= target) if mode == 'relative' else np.all(se <= target)
-                status = ('complete' if complete else 'unresolved_zero_variance' if np.any(se == 0)
-                          else 'target_met' if met else 'precision_miss')
+                status = 'complete' if complete else 'target_met'
+                sampling = dict(rounds=int(pending['rounds'])+1, sd_margin=self._sd_margin, growth=self._growth,
+                                sampled_leaves=[int(len(c)) for c in selected],
+                                stratum_sizes=[int(len(p)) for p in populations])
                 stats = dict(self.stats, seed=self.seed, epoch_id=self._epoch+1,
                     relative_error=target if mode == 'relative' else None,
                     absolute_error=target if mode == 'absolute' else None,
                     relative_standard_errors=ratios.tolist(),
                     cached_prefixes=int(known.sum()), residual_prefixes=int((~known).sum()),
-                    terminal_sample_prefixes=sum(len(s) for s in design[1]),
+                    terminal_sample_prefixes=sum(len(c) for c in selected),
                     eps2_deterministic=self.eps2_deterministic,
                     eps_variational=self.eps_variational,
-                    eps2_deterministic_ratio=self.eps2_deterministic_ratio, eps=0., planning=pending['planning'],
+                    eps2_deterministic_ratio=self.eps2_deterministic_ratio, eps=0., sampling=sampling,
                     diagnostics_scope='deterministic pass and completed fine prefix evaluations',
                     **self._count_summary())
                 result = ENPT2Result(self._energies.copy(), correction, self._energies+correction,
@@ -861,15 +641,14 @@ class ENPT2Session:
                     prefix_paths=self._paths if hasattr(self, '_paths') else ())
                 self._notify('complete', corrections=correction.tolist(), standard_errors=se.tolist(),
                              precision_status=status, relative_standard_errors=ratios.tolist(),
-                             baseline_corrections=self._baseline.tolist(), **request)
+                             baseline_corrections=self._baseline.tolist(), rounds=sampling['rounds'], **request)
                 self._known, self.stats = known, stats
                 if complete and self._history and self._history[-1]['status'] == 'complete':
                     previous = self._history[-1]
                     previous['cached_repeats'] = previous.get('cached_repeats', 0)+1
                     previous['last_target'] = target
                 else:
-                    self._history.append(dict(target=target, target_mode=mode, status=status,
-                                              planning=pending['planning']))
+                    self._history.append(dict(target=target, target_mode=mode, status=status, sampling=sampling))
                 self._epoch += 1
                 self._pending = None
                 return result
@@ -911,12 +690,11 @@ class ENPT2Session:
             metadata = dict(schema='adaptive-cached-stratified-prefix-v3', identity=self._identity,
                 seed=self.seed, epoch=self._epoch, eps2_deterministic=self.eps2_deterministic,
                 eps_variational=self.eps_variational, eps2_deterministic_ratio=self.eps2_deterministic_ratio,
-                pilot_rng=self._pilot_rng.bit_generator.state, production_rng=self._rng.bit_generator.state,
+                production_rng=self._rng.bit_generator.state,
                 pending=self._pending, history=self._history, stats=self.stats,
                 strata=[s.tolist() for s in self._strata],
-                policy=dict(pilot_size=self._pilot_size, pilot_divisor=self._pilot_divisor, pilot_cap=self._pilot_cap,
-                    sd_margin=self._sd_margin,
-                    census_fraction=self._census_fraction, near_zero_sigmas=self._near_zero_sigmas))
+                policy=dict(design='sequential', pilot_size=self._pilot_size, pilot_divisor=self._pilot_divisor,
+                    pilot_cap=self._pilot_cap, sd_margin=self._sd_margin, growth=self._growth))
             path, temporary = Path(path), None
             try:
                 with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.npz', delete=False) as output:
@@ -953,33 +731,34 @@ class ENPT2Session:
             np.any(saved['minimum'] < 0)):
             raise ValueError('invalid ENPT2 checkpoint energies or diagnostics')
         policy = metadata['policy']
-        pilot_size = _integer(policy['pilot_size'], 'checkpoint pilot_size')
-        if (pilot_size < 2 or not np.isfinite([policy['sd_margin'], policy['census_fraction'],
-                policy['near_zero_sigmas']]).all() or policy['sd_margin'] <= 0 or
-                not 0 < policy['census_fraction'] <= 1 or policy['near_zero_sigmas'] < 0):
-            raise ValueError('invalid ENPT2 checkpoint planning policy')
         if not 0 <= _integer(metadata['seed'], 'checkpoint seed') < 2**64 or _integer(metadata['epoch'], 'checkpoint epoch') < 0:
             raise ValueError('invalid ENPT2 checkpoint seed or epoch')
         pending = metadata['pending']
+        sequential = policy.get('design') == 'sequential'
+        if pending is not None and not sequential:
+            # An unfinished pilot/terminal plan from the earlier planner: its
+            # exact leaves are kept (they are in 'known'); sampling restarts.
+            pending = None
+            metadata['stats']['checkpoint_discarded_plan'] = True
+        if sequential:
+            pilot_size = _integer(policy['pilot_size'], 'checkpoint pilot_size')
+            margin, growth = policy['sd_margin'], policy['growth']
+            if pilot_size < 2 or not np.isfinite([margin, growth]).all() or margin <= 0 or growth <= 1:
+                raise ValueError('invalid ENPT2 checkpoint sampling policy')
         if pending is not None:
             target = pending['target']
-            if (pending['stage'] not in ('pilot', 'terminal') or not np.isfinite(target) or target < 0 or
+            if (pending.get('stage') != 'sequential' or not np.isfinite(target) or target < 0 or
                     pending.get('target_mode', 'relative') not in ('relative', 'absolute')):
                 raise ValueError('invalid ENPT2 checkpoint plan')
-            groups = pending['populations']
-            if len(groups) != len(pending['selected']):
-                raise ValueError('invalid ENPT2 checkpoint allocation')
+            groups, counts = pending['populations'], pending['counts']
             population = [i for group in groups for i in group]
-            chosen = [i for group in pending['selected'] for i in group]
-            if (len(set(population)) != len(population) or sorted(population) != np.flatnonzero(~saved['known']).tolist()
-                or len(set(chosen)) != len(chosen) or len(set(pending['done'])) != len(pending['done'])
-                or not set(pending['done']) <= set(chosen)):
+            sampled = {i for group, n in zip(groups, counts) for i in group[:n]}
+            if (len(groups) != len(counts) or any(not 0 <= n <= len(g) for g, n in zip(groups, counts))
+                    or len(set(population)) != len(population)
+                    or sorted(population) != np.flatnonzero(~saved['known']).tolist()
+                    or len(set(pending['done'])) != len(pending['done']) or not set(pending['done']) <= sampled):
                 raise ValueError('invalid ENPT2 checkpoint sampling support')
-            for population, chosen in zip(groups, pending['selected']):
-                if not set(chosen) <= set(population) or (pending['stage'] == 'terminal' and len(chosen) < min(2, len(population))):
-                    raise ValueError('invalid ENPT2 checkpoint stratum')
-        pilot_rng, rng = np.random.default_rng(), np.random.default_rng()
-        pilot_rng.bit_generator.state = metadata['pilot_rng']
+        rng = np.random.default_rng()
         rng.bit_generator.state = metadata['production_rng']
         if 'fine_external_csfs' in saved:
             counts = saved['fine_external_csfs']
@@ -997,13 +776,12 @@ class ENPT2Session:
         self._deterministic, self._baseline = saved['deterministic'].copy(), saved['baseline'].copy()
         self._deterministic.flags.writeable = self._baseline.flags.writeable = False
         self._strata = [np.asarray(s, dtype=np.intp) for s in strata]
-        self._pilot_rng, self._rng, self._pending = pilot_rng, rng, pending
+        self._rng, self._pending = rng, pending
         self._epoch, self._history, self.seed = metadata['epoch'], metadata['history'], metadata['seed']
-        self._pilot_size, self._sd_margin = pilot_size, policy['sd_margin']
-        # Checkpoints from before the scaled pilot planned with a fixed size.
-        self._pilot_divisor = _integer(policy.get('pilot_divisor', 2**62), 'checkpoint pilot_divisor')
-        self._pilot_cap = _integer(policy.get('pilot_cap', pilot_size), 'checkpoint pilot_cap')
-        self._census_fraction, self._near_zero_sigmas = policy['census_fraction'], policy['near_zero_sigmas']
+        if sequential:
+            self._pilot_size, self._sd_margin, self._growth = pilot_size, margin, growth
+            self._pilot_divisor = _integer(policy['pilot_divisor'], 'checkpoint pilot_divisor')
+            self._pilot_cap = _integer(policy['pilot_cap'], 'checkpoint pilot_cap')
         # Rebuilding currently repeats the deterministic pass. Account for that work
         # and its diagnostics; checkpoint restoration is not free preparation.
         fresh = dict(self.stats)

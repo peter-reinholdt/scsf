@@ -231,7 +231,6 @@ public:
         return values;
     }
     const std::vector<size_t> &deterministic_csfs() const {return deterministic_csfs_;}
-    size_t roots() const {return core_->ctx_->roots;}
     const std::vector<size_t> &fine_csfs() const {return fine_csfs_;}
     std::vector<Root> deterministic_roots() const {return reduce(deterministic_);}
     std::pair<std::vector<double>,std::vector<Root>> evaluate(const std::vector<size_t> &ids) {
@@ -243,28 +242,6 @@ public:
         std::vector<double> energies;energies.reserve(values.size());
         for(const auto &r:values)energies.push_back(r.energy.total());
         return {std::move(energies),reduce(values)};
-    }
-    // Screened energies of selected leaves at another cutoff, e.g. pilot probes
-    // for choosing the deterministic threshold. Neither the stored baseline nor
-    // any fine energy or count changes.
-    std::pair<std::vector<double>,std::vector<size_t>> screened(const std::vector<size_t> &ids,double eps) {
-        check_cutoff(eps);
-        for(size_t i=0;i<ids.size();++i)if(ids[i]>=paths.size() || (i && ids[i]<=ids[i-1]))
-            throw std::invalid_argument("prefix IDs must be distinct, sorted population indices");
-        std::vector<size_t> csfs;
-        const auto values=run(ids,eps,&csfs);
-        std::vector<double> energies;energies.reserve(values.size());
-        for(const auto &r:values)energies.push_back(r.energy.total());
-        return {std::move(energies),std::move(csfs)};
-    }
-    // Replace the stored deterministic baseline by a complete pass at a new
-    // cutoff. The frontier, fine energies and fine counts are unchanged.
-    void rebaseline(double eps) {
-        check_cutoff(eps);
-        std::vector<size_t> ids(paths.size());std::iota(ids.begin(),ids.end(),0);
-        std::vector<size_t> csfs;
-        auto values=run(ids,eps,&csfs);
-        deterministic_=std::move(values);deterministic_csfs_=std::move(csfs);
     }
     // Calibration-only deterministic sweeps reuse the physical context and frozen
     // frontier. They neither change the stored baseline nor any fine energy.
@@ -278,11 +255,6 @@ public:
         return {std::move(energies),reduce(values)};
     }
 private:
-    void check_cutoff(double eps) const {
-        if(!std::isfinite(eps) || eps<=0.)throw std::invalid_argument("screened ENPT2 cutoff must be positive and finite");
-        if(core_->ctx_->roots>1 && core_->root_weights_.empty())
-            throw std::invalid_argument("positive deterministic profiles require a screened context");
-    }
     std::vector<Root> reduce(const std::vector<Root> &values) const {
         const size_t roots=core_->ctx_->roots;std::vector<Root> result(roots);
         for(size_t i=0;i<values.size();++i)result[i%roots].merge(values[i]);

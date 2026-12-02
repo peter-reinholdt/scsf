@@ -2,20 +2,8 @@
 from threading import Event, Lock, Thread
 from time import perf_counter
 
-_STAGE_NAMES = {
-    'preparing': 'deterministic pass',
-    'cutoff_probing': 'threshold probes',
-    'rebaselining': 'deterministic pass (refined threshold)',
-    'pilot_start': 'pilot sample',
-    'terminal_start': 'sampling',
-    'terminal_plan': 'sampling',
-}
-_STATUS = {
-    'target_met': 'target met',
-    'precision_miss': 'target NOT met',
-    'complete': 'exact, every leaf evaluated',
-    'unresolved_zero_variance': 'unresolved: zero sample variance in a stratum',
-}
+_STAGE_NAMES = {'preparing': 'deterministic pass', 'sampling_start': 'sampling'}
+_STATUS = {'target_met': 'target met', 'complete': 'exact, every leaf evaluated'}
 
 
 def format_seconds(seconds):
@@ -83,9 +71,7 @@ class ProgressPrinter:
             phase = event['phase']
             handler = getattr(self, '_on_'+phase, None)
             if handler is not None:
-                handler(event)
-            elif phase.endswith('_progress'):
-                self._on_progress(event)
+                handler(event)  # batch-level events update _latest for the heartbeat only
 
     def _on_preparing(self, event):
         self._step = 0
@@ -112,75 +98,23 @@ class ProgressPrinter:
         else:
             self._print(f'Target: relative standard error {100*relative:.3g}% of PT2 for every root')
 
-    def _on_pilot_start(self, event):
+    def _on_sampling_start(self, event):
         self._target(event)
-        remaining = event['leaf_population']-event['completed_fine_leaves']
-        self._begin('pilot_start', f"pilot: exact PT2 for {event['selected_total']:,} random leaves "
-                    f"(of {remaining:,} not yet exact) to estimate the remainder beyond the deterministic part")
-
-    def _on_terminal_start(self, event):
-        self._target(event)
+        population = event.get('sampling_population', 0)
         if event.get('selected_completed', 0):
-            self._begin('terminal_start', f"resuming: {event['selected_completed']:,} of "
-                        f"{event['selected_total']:,} planned leaves already evaluated")
+            text = (f"resuming sampling: {event['selected_completed']:,} of {population:,} remaining leaves "
+                    f"already evaluated")
         else:
-            self._begin('terminal_start', f"exact PT2 for {event['selected_total']:,} leaves")
+            text = (f"sequential sampling over {population:,} leaves in {event['strata']} strata: exact PT2 for a "
+                    f"growing random sample until {event['sd_margin']:g} sigma is within the target")
+        self._begin('sampling_start', text)
 
-    def _on_progress(self, event):
-        done, total = event.get('selected_completed', 0), event.get('selected_total', 0)
-        if total and done >= total:
-            return  # the stage summary (pilot estimate or result) follows directly
-        text = f'  {done:,}/{total:,} leaves'
-        if 'partial_corrections' in event:
-            text += (f": PT2 ≈ {format_energies(event['partial_corrections'], event['partial_standard_errors'])}"
-                     f" (running estimate)")
-        self._print(text+f"  [{format_seconds(perf_counter()-self._stage_started)}]")
-
-    def _on_pilot_complete(self, event):
-        self._print(f"  pilot estimate: PT2 = {format_energies(event['corrections'], event['standard_errors'])}"
-                    f"  [{format_seconds(perf_counter()-self._stage_started)}, "
-                    f"{event.get('fine_external_csfs', 0):.3g} external CSFs]")
-
-    def _on_cutoff_probing(self, event):
-        self._begin('cutoff_probing', f"choosing the deterministic threshold: probing the "
-                    f"{event['pilot_leaves']:,} pilot leaves at finer eps2")
-
-    def _on_cutoff_choice(self, event):
-        candidates, chosen = event['candidates'], event['chosen']
-        if len(candidates) == 1:
-            if self._stage != 'cutoff_probing':
-                self._step += 1
-                self._print(f"Step {self._step}: keeping eps2 = {chosen:.3g} Eh; predicted sampling "
-                            f"({format_seconds(candidates[0]['sampling_seconds'])}) does not justify a finer pass")
-            return
-        self._print('    eps2 (Eh)   new pass    sampling    predicted')
-        for c in candidates:
-            mark = '  <- chosen' if c['eps'] == chosen else ''
-            self._print(f"    {c['eps']:<10.3g} {format_seconds(c['pass_seconds']):>9} "
-                        f"{format_seconds(c['sampling_seconds']):>11} "
-                        f"{format_seconds(c['pass_seconds']+c['sampling_seconds']):>12}{mark}")
-
-    def _on_rebaselining(self, event):
-        self._stage = 'rebaselining'
-        self._stage_started = perf_counter()
-        self._print(f"  recomputing the deterministic pass at eps2 = {event['eps2_deterministic']:.3g} Eh")
-
-    def _on_rebaselined(self, event):
-        seconds = event.get('pass_seconds')
-        timing = f'  [{format_seconds(seconds)}]' if seconds else ''
-        self._print(f"  deterministic PT2 = {format_energies(event['deterministic_corrections'])}{timing}")
-
-    def _on_terminal_plan(self, event):
-        planning = event.get('planning') or {}
-        counts, sizes = planning.get('terminal_counts', []), planning.get('terminal_populations', [])
-        chosen, population = sum(counts), sum(sizes)
-        if counts and chosen == population:
-            text = (f'exact completion: evaluating all {population:,} remaining leaves '
-                    f'(cheaper than sampling at this target)')
-        else:
-            text = (f'sampling: exact PT2 for {chosen:,} of {population:,} remaining leaves, '
-                    f'stratified by deterministic magnitude')
-        self._begin('terminal_plan', text)
+    def _on_round(self, event):
+        done, total = event.get('selected_completed', 0), event.get('sampling_population', 0)
+        estimate = format_energies(event['partial_corrections'], event['partial_standard_errors'])
+        verdict = '  -> stop' if event.get('stop') else ''
+        self._print(f"  round {event.get('sampling_round', 1)}: {done:,}/{total:,} leaves, PT2 = {estimate}"
+                    f"  [{format_seconds(perf_counter()-self._stage_started)}]{verdict}")
 
     def _on_complete(self, event):
         values, errors = event['corrections'], event['standard_errors']
@@ -218,7 +152,7 @@ class ProgressPrinter:
                     continue
                 name = _STAGE_NAMES.get(self._stage, 'working')
                 leaves = f"{native['completed_leaves']:,}/{native['total_leaves']:,} leaves"
-                if self._stage in ('pilot_start', 'terminal_start', 'terminal_plan') and event.get('selected_total'):
+                if self._stage == 'sampling_start' and event.get('selected_total'):
                     done = event.get('selected_completed', 0)+native['completed_leaves']
                     leaves = f"{done:,}/{event['selected_total']:,} leaves"
                 self._print(f"  ... {name}: {leaves} done, {native['external_csfs']:.3g} external CSFs so far "

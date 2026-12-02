@@ -99,10 +99,9 @@ standard error; `EPS2=0` is exact. It excludes `--enpt2-relative-error` and
 `--enpt2-checkpoint`. The Python equivalents are `op.deterministic_enpt2(energies,
 vectors, eps2)` and `native_deterministic_enpt2`.
 The driver reports corrections, standard errors and a precision status. During
-ENPT2 it prints numbered steps (deterministic pass, pilot, threshold choice with
-predicted times, sampling), a running `PT2 ≈ value ± error` estimate after each
-sampling batch, and a heartbeat whose interval grows from 10 s to at most one
-minute. The result line separates the deterministic part from the sampled
+ENPT2 it prints the deterministic pass, then one line per sampling round with
+the running `PT2 = value ± error`, and a heartbeat whose interval grows from
+10 s to at most one minute. The result line separates the deterministic part from the sampled
 remainder and compares the achieved relative error with the target. `--quiet`
 suppresses these updates.
 
@@ -144,12 +143,9 @@ an absolute denominator at or below `1e-10` hartree raises an error.
 
 Pass `progress=True` to any of the ENPT2 entry points for flushed stage messages
 and a heartbeat. Alternatively pass a callable receiving progress dictionaries on
-the calculation thread. A diagnostic pilot estimate is labelled as such. Batch
-events carry `partial_corrections` and `partial_standard_errors` once every
-stratum has at least two completed leaves: planned samples are evaluated in a
-seeded random order (independent of the sampling RNG), so the completed leaves
-form a stratified random sample and the running estimate ends at the final
-result. Reporting does not change the selected sample or the precision decision.
+the calculation thread. Each sampling round emits a `round` event carrying
+`partial_corrections` and `partial_standard_errors`; the last round's values are
+the final result. Reporting does not change the sample or the stop decision.
 Callbacks run at stage/batch barriers; the built-in heartbeat polls read-only
 native counters in a background thread.
 
@@ -168,17 +164,10 @@ all remain exclusive and cover the external space. Execution can subdivide a
 sampled leaf further while reducing all its children back to the same observation.
 There is no coefficient-probability exponent or user prefix-depth parameter.
 
-The screened deterministic cutoff starts at `eps2_deterministic = 0.01 * eps_variational`,
-or one step finer (`0.01/3 * eps_variational`) for relative targets of `0.002` or tighter,
-including the default; absolute targets start at `0.01`.
-After the pilot, the pilot leaves are also screened at one third, one ninth, ...
-of that cutoff. These probes predict both the cost of a complete deterministic
-pass and the terminal sampling work at each candidate. When a finer cutoff is
-predicted to lower the remaining time, the deterministic baseline is recomputed
-once at that cutoff before the terminal draw; the strata and pilot are retained.
-Large basis sets typically refine (ozone/aug-cc-pVTZ: 1e-5 to 3.3e-6), while
-small systems keep the initial cutoff. Results record `eps2_deterministic_initial`,
-`cutoff_refinements` and the probed candidates; checkpoints store the refined cutoff. The driver supplies the final HCI `--eps`
+The screened deterministic cutoff is `eps2_deterministic = rho * eps_variational`
+with `rho = 0.01` for relative targets of `0.005` or looser, `0.01/3` from `0.001`
+to `0.005` (including the default `0.002`), and `0.01/9` for tighter targets;
+absolute targets use `0.01/3`. The driver supplies the final HCI `--eps`
 automatically. Python operators retain their last successful `select_hci`
 threshold; for a loaded or manually constructed selected space, pass
 `eps_variational` explicitly. An unknown threshold is not replaced by an absolute
@@ -188,14 +177,17 @@ metadata. The actual thresholds and ratio are recorded in result statistics.
 The ratio was selected for the default precision using
 [water, ozone, benzene and two-root N2 tests](benchmarks/records/deterministic-ratio/README.md).
 
-A bounded pilot chooses a fixed terminal stratified sample or exact census.
-The production draw is fresh. `target_met` means every root's **estimated**
-`sigma_PT2 / abs(E_PT2)` meets the request; it does not bound the actual error.
-`precision_miss` and `unresolved_zero_variance` are explicit outcomes, with no
-redraw-until-success loop. `complete` means exact population exhaustion and zero
-sampling uncertainty, including for an exactly zero correction. Tight targets
-can legitimately favor a census. Internal policies remain subject to the
-[calibration plan](plans/stratified-cached-prefix-enpt2-production-plan.md).
+After the deterministic pass, leaves are sampled sequentially. Each stratum's
+remaining leaves get one seeded random order. The first round evaluates
+`max(8, min(32, ceil(N_h/64)))` leaves per stratum exactly; each further round
+raises the total by half, shared in proportion to stratum size. Sampling stops
+at the first round where `1.5 * sigma` is within the target for every root, or
+when every leaf is exact. A stratum whose sampled residuals are all identical is
+not trusted to be exact and keeps growing. `target_met` means every root's
+**estimated** error meets the request; it does not bound the actual error.
+`complete` means every leaf was evaluated exactly, including for an exactly
+zero correction; tight targets and corrections near zero can legitimately end
+in a census.
 
 To reuse exact block energies or resume an interrupted experiment:
 
@@ -213,8 +205,9 @@ with op.prepare_enpt2(energies, coefficients, checkpoint='pt2.npz') as session:
 `prepare_native_enpt2` accepts native coefficient rows. Live sessions reserve the
 operator workspace; close them before products, density calculations or basis
 growth. Eigenpairs are copied; integral arrays must remain unchanged. Checkpoints
-validate physical inputs and variational-threshold provenance, retain the frozen leaf population and selected terminal
-sample, and allow different execution resources. Interrupted calls publish no
+validate physical inputs and variational-threshold provenance, retain the frozen leaf population, the sampling
+order and progress, and allow different execution resources. An unfinished plan
+from the earlier pilot/terminal planner is discarded on restore; its exact leaves are kept. Interrupted calls publish no
 partial estimate and resume with their original target. Successive estimates
 share a cache and must not be averaged as independent measurements.
 
