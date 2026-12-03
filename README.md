@@ -78,38 +78,29 @@ insufficient limit raises a memory error. Process RSS also includes the
 integral input, the basis, Python and Davidson arrays, and other workspace.
 The Python constructor accepts the same limit as `max_mem` in bytes.
 
-The energy driver prints HCI growth, per-iteration Davidson timings and a
-final phase table by default. Use `--quiet` for summaries and the table, or
-`--sci-stats` for detailed counters. The energy driver also supports an exact
+The energy driver prints HCI growth and per-iteration Davidson timings by
+default, then a results section: the HCI convergence history, variational
+energies with Ritz residuals (and excitation energies for several roots), the
+PT2 details and a final energy table with roots as columns, followed by a phase
+timing table. Use `--quiet` for one line per HCI step plus the results, or
+`--sci-stats` for detailed counters. `--results-json PATH` also writes the
+results (energies, HCI history, PT2 and its screening levels, timings) as JSON. The energy driver also supports an exact
 leading-block preconditioner and Jacobi–Davidson corrections.
 
-ENPT2 uses stratified sampling of exclusive, adaptive occupation prefixes and
-caches complete zero-cutoff contributions. Use `--enpt2` after the final Davidson
-solve. The accuracy control is `--enpt2-relative-error` (default `0.002`),
-which requests an estimated one-sigma error relative to the PT2 correction for
-every root, or alternatively `--enpt2-error EH`, an absolute one-sigma target in
-hartree for every root (useful for energy differences and for corrections near
-zero). Either implies `--enpt2`; set it to zero for exact PT2. `--enpt2-seed` controls reproducibility;
-`--enpt2-checkpoint path.npz` saves progress and resumes a compatible calculation.
-For a fixed-cutoff estimate without sampling, `--enpt2-deterministic EPS2`
-(implies `--enpt2`) runs only the screened deterministic pass: couplings whose
-bound falls below `EPS2` hartree are dropped for whole occupation pairs. A
-positive `EPS2` is biased and reports `precision_status=screened` with zero
-standard error; `EPS2=0` is exact. It excludes `--enpt2-relative-error` and
-`--enpt2-checkpoint`. The Python equivalents are `op.deterministic_enpt2(energies,
-vectors, eps2)` and `native_deterministic_enpt2`.
-The same pass also sums E2 on `--enpt2-levels N` thresholds (default 12, spaced
-by sqrt(3), finest = `EPS2`; `1` disables) at about 10-15% extra cost, and
-extrapolates them to `EPS2 -> 0` by fitting the decaying steps (log-normal
-tail model). The driver prints `enpt2_extrapolated`, the corrected energy, an
-empirical `extrapolation_uncertainty` (an estimate, not a bound) and the method;
-with no settled tail (`none`/`geometric-bound`) the estimate is the finest level.
-The driver reports corrections, standard errors and a precision status. During
-ENPT2 it prints the deterministic pass, then one line per sampling round with
-the running `PT2 = value ± error`, and a heartbeat whose interval grows from
-10 s to at most one minute. The result line separates the deterministic part from the sampled
-remainder and compares the achieved relative error with the target. `--quiet`
-suppresses these updates.
+ENPT2 runs after the final Davidson solve with `--enpt2`. One deterministic
+pass visits every external CSF connected to the variational space and drops the
+couplings whose bound `|H_ai c_i|` falls below `eps2` hartree, screening whole
+occupation pairs. `--enpt2-eps2 EPS2` sets the cutoff (default `0.01 * --eps`;
+implies `--enpt2`); `EPS2=0` is exact PT2. A positive cutoff biases PT2, so the
+same pass also sums PT2 on `--enpt2-levels N` thresholds (default 12, four per
+decade, `EPS2*10**(j/4)`, finest = `EPS2`; `1` disables) at about 10-15% extra
+cost and extrapolates them to `EPS2 -> 0` by fitting the decaying steps
+(log-normal tail model). The driver tabulates PT2 at every threshold with the
+change from the previous one, the extrapolated value with an empirical
+uncertainty (an estimate, not a bound) and how each root was extrapolated; a
+root whose steps have not settled keeps its finest-level value. During the pass
+it prints a heartbeat whose interval grows from 10 s to at most one minute;
+`--quiet` suppresses it.
 
 ## Python API
 
@@ -133,88 +124,39 @@ The driver remaps the previous Davidson vectors when selected rows move.
 [HCI example](examples/hci.py).
 
 ```python
-result = op.enpt2(energies, coefficients, eps_variational=1e-3, relative_error=2e-3, seed=11)
-absolute = op.enpt2(energies, coefficients, eps_variational=1e-3, absolute_error=1e-5)  # hartree
-print(result.corrections, result.standard_errors, result.precision_status)
-exact = op.enpt2(energies, coefficients, relative_error=0)
+result = op.enpt2(energies, coefficients)          # eps2 = 0.01 * last HCI eps
+result = op.enpt2(energies, coefficients, 1e-5)    # explicit eps2 in hartree
+print(result.corrections, result.extrapolated_corrections, result.extrapolation_uncertainties)
+exact = op.enpt2(energies, coefficients, 0.)
 ```
 
 `enpt2` accepts public CSF rows; `native_enpt2` accepts native occupation-block
 rows. Pass total variational energies including `ecore` and matching signed,
-normalized Ritz vectors. `ENPT2Result` contains per-root corrections, corrected
-energies, covariance, relative standard errors, evaluated denominator diagnostics
-and timing/memory statistics. ENPT2 uses the operator's `max_mem` budget and
-supports dense, packed and symmetry-blocked integrals. A nonzero amplitude with
-an absolute denominator at or below `1e-10` hartree raises an error.
+normalized Ritz vectors. Without `eps2`, the cutoff is `0.01 * eps_variational`;
+operators retain the threshold of their last successful `select_hci`, and for a
+loaded or manually constructed space pass `eps_variational` (or `eps2`)
+explicitly. `ENPT2Result` contains per-root corrections at `eps2`, corrected
+energies, the screening grid (`screening_levels`, `level_corrections`), the
+extrapolated corrections and energies with their uncertainties and methods,
+evaluated denominator diagnostics and timing/memory statistics. ENPT2 uses the
+operator's `max_mem` budget and supports dense, packed and symmetry-blocked
+integrals. A nonzero amplitude with an absolute denominator at or below `1e-10`
+hartree raises an error.
 
-Pass `progress=True` to any of the ENPT2 entry points for flushed stage messages
-and a heartbeat. Alternatively pass a callable receiving progress dictionaries on
-the calculation thread. Each sampling round emits a `round` event carrying
-`partial_corrections` and `partial_standard_errors`; the last round's values are
-the final result. Reporting does not change the sample or the stop decision.
-Callbacks run at stage/batch barriers; the built-in heartbeat polls read-only
-native counters in a background thread.
+Pass `progress=True` for flushed stage messages and a heartbeat, or a callable
+receiving `preparing`/`prepared` event dictionaries on the calculation thread;
+the heartbeat polls read-only native counters in a background thread.
 
-Results expose `prefix_paths`, `external_csfs_per_leaf` and
-`deterministic_external_csfs_per_leaf`. These count unique external CSFs visited
-in each exclusive leaf, once for all roots, including zero-amplitude candidates.
-The deterministic pass visits only screened candidates. Fine counts are exact
-after evaluating a leaf and `-1` for unknown leaves; they are not predictions of
-the entire formal Hilbert space. `session.external_csfs_per_leaf` returns the
-current counts. Checkpoints retain the counts.
+The planner partitions the external space into exclusive occupation-prefix
+leaves (at most 8192), splitting expensive regions using bounded structural
+probes; execution subdivides heavy leaves further. Results expose
+`prefix_paths` and `external_csfs_per_leaf`, the unique external CSFs visited in
+each leaf (once for all roots, including zero-amplitude candidates).
 
-The planner starts from the root occupation prefix and splits expensive regions
-using bounded structural probes. The resulting leaves can have different depths;
-all remain exclusive and cover the external space. Execution can subdivide a
-sampled leaf further while reducing all its children back to the same observation.
-There is no coefficient-probability exponent or user prefix-depth parameter.
-
-The screened deterministic cutoff is `eps2_deterministic = rho * eps_variational`
-with `rho = 0.01` for relative targets of `0.005` or looser, `0.01/3` from `0.001`
-to `0.005` (including the default `0.002`), and `0.01/9` for tighter targets;
-absolute targets use `0.01/3`. The driver supplies the final HCI `--eps`
-automatically. Python operators retain their last successful `select_hci`
-threshold; for a loaded or manually constructed selected space, pass
-`eps_variational` explicitly. An unknown threshold is not replaced by an absolute
-default. A zero variational threshold gives an exact deterministic pass, and an
-explicit `relative_error=0` request bypasses screening without requiring selection
-metadata. The actual thresholds and ratio are recorded in result statistics.
-The ratio was selected for the default precision using
-[water, ozone, benzene and two-root N2 tests](benchmarks/records/deterministic-ratio/README.md).
-
-After the deterministic pass, leaves are sampled sequentially. Each stratum's
-remaining leaves get one seeded random order. The first round evaluates
-`max(8, min(32, ceil(N_h/64)))` leaves per stratum exactly; each further round
-raises the total by half, shared in proportion to stratum size. Sampling stops
-at the first round where `1.5 * sigma` is within the target for every root, or
-when every leaf is exact. A stratum whose sampled residuals are all identical is
-not trusted to be exact and keeps growing. `target_met` means every root's
-**estimated** error meets the request; it does not bound the actual error.
-`complete` means every leaf was evaluated exactly, including for an exactly
-zero correction; tight targets and corrections near zero can legitimately end
-in a census.
-
-To reuse exact block energies or resume an interrupted experiment:
-
-```python
-with op.prepare_enpt2(energies, coefficients, eps_variational=1e-3, seed=11) as session:
-    try:
-        result = session.estimate(relative_error=2e-3)
-    finally:
-        session.save_checkpoint('pt2.npz')
-
-with op.prepare_enpt2(energies, coefficients, checkpoint='pt2.npz') as session:
-    result = session.estimate(relative_error=2e-3)
-```
-
-`prepare_native_enpt2` accepts native coefficient rows. Live sessions reserve the
-operator workspace; close them before products, density calculations or basis
-growth. Eigenpairs are copied; integral arrays must remain unchanged. Checkpoints
-validate physical inputs and variational-threshold provenance, retain the frozen leaf population, the sampling
-order and progress, and allow different execution resources. Interrupted calls publish no
-partial estimate and resume with their original target. Successive estimates
-share a cache and must not be averaged as independent measurements.
-
+The semistochastic estimator (stratified leaf sampling with checkpoints) has
+been removed: at matched accuracy the extrapolated deterministic pass was faster
+and its error estimate more reliable
+([comparison](benchmarks/records/deterministic-vs-semistochastic-2026-12-02/README.md)).
 The experimental source/owner/comb samplers, legacy uniform sampler and their
 cutoff/sample-count/depth options have been retired. Historical experiments and
 negative results remain under `benchmarks/records/stage5` and `stage6`.

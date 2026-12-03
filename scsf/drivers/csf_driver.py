@@ -12,6 +12,7 @@ PySCF is required for the XYZ input route.
 """
 import argparse
 from collections import Counter
+import json
 from itertools import count
 from pathlib import Path
 import re
@@ -24,6 +25,8 @@ from ..csf import _configuration
 from ..integrals import rotate_hamiltonian
 from .molecular import active_mo_symmetry, correlated_density, integrals_from_scf, point_group_choice, run_scf
 from .solvers import solve_ci
+
+HARTREE_EV = 27.211386245988   # CODATA 2018
 
 
 def memory_bytes(value):
@@ -101,28 +104,20 @@ def natural_orbitals(density, method, *, symmetry=None):
     return orbitals[:, order]
 
 def build_parser():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     allow_abbrev=False)
     space = parser.add_argument_group('Integrals and orbital space')
     selection = parser.add_argument_group('Selection and growth')
     products = parser.add_argument_group('Hamiltonian products')
     davidson = parser.add_argument_group('Davidson solver')
     perturbation = parser.add_argument_group('Epstein–Nesbet perturbation theory')
     perturbation.add_argument('--enpt2', action='store_true', help='compute ENPT2 after the final Davidson solve')
-    perturbation.add_argument('--enpt2-relative-error', type=float,
-                              help='relative one-sigma target for every PT2 root; 0 requests exact PT2 (default: 0.002)')
-    perturbation.add_argument('--enpt2-error', type=float, metavar='EH',
-                              help='absolute one-sigma target in hartree for every PT2 root, instead of '
-                                   '--enpt2-relative-error; 0 requests exact PT2 (implies --enpt2)')
-    perturbation.add_argument('--enpt2-deterministic', type=float, metavar='EPS2',
-                              help='screened deterministic ENPT2 only, dropping couplings below EPS2 hartree; '
-                                   'no stochastic correction, so EPS2>0 is biased and 0 is exact (implies --enpt2)')
+    perturbation.add_argument('--enpt2-eps2', type=float, metavar='EPS2',
+                              help='drop couplings whose bound falls below EPS2 hartree; 0 is exact PT2 '
+                                   '(default: 0.01*--eps; implies --enpt2)')
     perturbation.add_argument('--enpt2-levels', type=int, default=12, metavar='N',
-                              help='with --enpt2-deterministic, also accumulate PT2 at N screening thresholds '
-                                   'EPS2*sqrt(3)**j in the same pass and extrapolate to EPS2 -> 0; 1 disables '
-                                   '(default: 12)')
-    perturbation.add_argument('--enpt2-seed', type=int, default=0, help='sampling seed (default: 0)')
-    perturbation.add_argument('--enpt2-checkpoint', type=Path,
-                              help='save a prefix checkpoint here and resume it when present')
+                              help='also accumulate PT2 at N screening thresholds EPS2*10**(j/4) in the same pass '
+                                   'and extrapolate to EPS2 -> 0; 1 disables (default: 12)')
     source = space.add_mutually_exclusive_group(required=True)
     source.add_argument('--integrals')
     source.add_argument('--xyz')
@@ -152,6 +147,8 @@ def build_parser():
     selection.add_argument('--selection-unit', choices=('csf', 'configuration'), default='csf',
                            help='HCI selection unit (default: csf)')
     parser.add_argument('--quiet', action='store_true', help='show cycle summaries and final timings')
+    parser.add_argument('--results-json', type=Path, metavar='PATH',
+                        help='also write the final results (energies, HCI history, PT2) to this JSON file')
     parser.add_argument('--sci-stats', action='store_true', help='show detailed phase timings and totals')
     products.add_argument('--nthreads', type=int, default=default_cli_threads(),
                           help='native workers (default: available physical cores, up to 256)')
@@ -184,28 +181,10 @@ def configure_driver(args, parser):
         parser.error('Davidson block size and JD iterations must be nonnegative')
     if not 1 <= args.enpt2_levels <= 16:
         parser.error('--enpt2-levels must be between 1 and 16')
-    if args.enpt2_deterministic is not None:
-        if not np.isfinite(args.enpt2_deterministic) or args.enpt2_deterministic < 0:
-            parser.error('--enpt2-deterministic must be finite and nonnegative')
-        if (args.enpt2_relative_error is not None or args.enpt2_error is not None
-                or args.enpt2_checkpoint is not None):
-            parser.error('--enpt2-deterministic has no stochastic part; it excludes '
-                         '--enpt2-relative-error, --enpt2-error and --enpt2-checkpoint')
+    if args.enpt2_eps2 is not None:
+        if not np.isfinite(args.enpt2_eps2) or args.enpt2_eps2 < 0:
+            parser.error('--enpt2-eps2 must be finite and nonnegative')
         args.enpt2 = True
-    elif args.enpt2_error is not None:
-        args.enpt2 = True
-        if args.enpt2_relative_error is not None:
-            parser.error('give --enpt2-relative-error or --enpt2-error, not both')
-        if not np.isfinite(args.enpt2_error) or args.enpt2_error < 0:
-            parser.error('--enpt2-error must be finite and nonnegative')
-    elif args.enpt2_relative_error is None:
-        args.enpt2_relative_error = 2e-3
-    else:
-        args.enpt2 = True  # a precision target implies --enpt2
-    if args.enpt2_relative_error is not None and (not np.isfinite(args.enpt2_relative_error) or args.enpt2_relative_error < 0):
-        parser.error('--enpt2-relative-error must be finite and nonnegative')
-    if not 0 <= args.enpt2_seed < 2**64:
-        parser.error('--enpt2-seed must fit an unsigned 64-bit integer')
 
 
 def initial_space(args, parser, ham, nelec):
@@ -336,6 +315,140 @@ def grow_guess(vectors, size, remap=None):
     return result
 
 
+def format_count(n):
+    return f'{n:,}' if n < 10**12 else f'{n:.3e}'
+
+
+def format_wall(seconds):
+    if seconds < 60:
+        return f'{seconds:.3f} s' if seconds < 10 else f'{seconds:.1f} s'
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f'{int(minutes)} min {seconds:04.1f} s'
+    hours, minutes = divmod(int(minutes), 60)
+    return f'{hours} h {minutes:02d} min'
+
+
+def format_bytes(n):
+    for unit in ('B', 'KiB', 'MiB', 'GiB'):
+        if n < 1024 or unit == 'GiB':
+            return f'{n:.2f} {unit}' if unit != 'B' else f'{int(n)} B'
+        n /= 1024
+
+
+def format_roots(values):
+    """One root as a bare value; several as 'root i: value' terms."""
+    if len(values) == 1:
+        return f'{values[0]:.12f}'
+    return ', '.join(f'root {i}: {value:.12f}' for i, value in enumerate(values))
+
+
+def section(title):
+    print(f'\n{title}\n{"=" * len(title)}')
+
+
+def table(header, rows, indent='  '):
+    """Right-aligned columns; the first column is left-aligned."""
+    widths = [max(len(str(row[j])) for row in [header, *rows]) for j in range(len(header))]
+    for row in [header, *rows]:
+        cells = [f'{str(cell):<{widths[0]}}' if j == 0 else f'{str(cell):>{widths[j]}}' for j, cell in enumerate(row)]
+        print((indent+'   '.join(cells)).rstrip())
+
+
+_METHODS = {
+    'lognormal': 'log-normal tail fitted to the last {n} changes',
+    'geometric-bound': 'changes not yet settled; finest value kept, ± from the recent changes',
+    'none': 'changes not yet settled; finest value kept, ± from the recent changes',
+}
+
+
+def print_results(args, energies, history, correction, enpt2_seconds):
+    """Human-readable summary of the run; returns the same data for --results-json."""
+    roots = range(len(energies))
+    names = [f'root {r}' for r in roots]
+    steps = history['steps']
+    section('Results')
+    print(f'Variational space: {steps[-1]["csfs"]:,} CSFs after {len(steps)-1} HCI '
+          f'step{"" if len(steps) == 2 else "s"} '
+          f'(full space {format_count(history["dimension"])}); stopped because {history["stop"]}.')
+    print('\nHCI convergence (E / Eh)')
+    table(['step', 'CSFs', 'added', *names, 'wall'],
+          [[s['step'], f'{s["csfs"]:,}', f'{s["added"]:,}' if s['step'] else '-',
+            *[f'{e:.12f}' for e in s['energies']], *['']*(len(names)-len(s['energies'])),
+            format_wall(s['seconds'])] for s in steps])
+    residuals = steps[-1]['residuals']
+    print('\nVariational energies')
+    header = ['root', 'E / Eh', 'Ritz residual']+(['E - E(root 0) / eV'] if len(energies) > 1 else [])
+    table(header, [[r, f'{energies[r]:.12f}', f'{residuals[r]:.1e}']
+                   + ([f'{(energies[r]-energies[0])*HARTREE_EV:.4f}' if r else '-'] if len(energies) > 1 else [])
+                   for r in roots])
+    results = dict(csfs=steps[-1]['csfs'], full_dimension=history['dimension'], hci_steps=steps,
+                   hci_stop=history['stop'], variational_energies=list(map(float, energies)),
+                   ritz_residuals=list(map(float, residuals)))
+    if correction is None:
+        return results
+    stats = correction.stats
+    totals = [('E(var)', correction.variational_energies, None)]
+    pt2 = dict(eps2=correction.eps2, exact=correction.exact, corrections=correction.corrections.tolist(),
+               seconds=enpt2_seconds)
+    eps2 = correction.eps2
+    kind = 'exact (no screening)' if correction.exact else f'couplings below eps2 = {eps2:g} Eh skipped'
+    ratio = '' if not stats.get('eps2_ratio') else f' (eps2 = {stats["eps2_ratio"]:g} x HCI eps)'
+    print(f'\nEpstein–Nesbet PT2: {kind}{ratio}')
+    print(f'  {len(correction.prefix_paths):,} prefix leaves, {format_count(stats["external_csfs"])} external '
+          f'CSFs visited, {format_wall(enpt2_seconds)}, tracked peak memory '
+          f'{format_bytes(stats["peak_tracked_memory_bytes"])}')
+    label = 'PT2' if correction.exact else 'PT2(eps2)'
+    rows = [(label, correction.corrections, None), (f'E(var) + {label}', correction.corrected_energies, None)]
+    if correction.extrapolated_corrections is not None:
+        print_levels(correction, names)
+        extrapolated = correction.extrapolated_corrections
+        uncertainty = correction.extrapolation_uncertainties
+        rows += [('PT2(eps2 -> 0)', extrapolated, uncertainty),
+                 ('E(var) + PT2(eps2 -> 0)', correction.extrapolated_energies, uncertainty)]
+        pt2.update(screening_levels=correction.screening_levels.tolist(),
+                   level_corrections=correction.level_corrections.tolist(),
+                   extrapolated_corrections=extrapolated.tolist(),
+                   extrapolation_uncertainties=uncertainty.tolist(),
+                   extrapolation_methods=list(correction.extrapolation_methods))
+    totals += rows
+    print('\nFinal energies (Eh)')
+    table(['', *names], [[label, *[f'{v:.12f}' for v in values]] for label, values, _ in totals]
+          + [['  ± extrapolation uncertainty', *[f'{u:.12f}' for u in errors]]
+             for _, _, errors in totals[-1:] if errors is not None])
+    if correction.extrapolated_corrections is not None:
+        print('  The extrapolation uncertainty is an empirical estimate from the fit, not a bound.')
+    if len(energies) > 1:
+        print('\nExcitation energies relative to root 0 (eV)')
+        table(['', *names[1:]], [[label, *[f'{(v[r]-v[0])*HARTREE_EV:.4f}' for r in roots if r]]
+                                 for label, v, _ in totals if not label.startswith('PT2')])
+    results['enpt2'] = pt2
+    return results
+
+
+def print_levels(correction, names):
+    """E2 at every screening threshold of the deterministic pass and the extrapolated limit."""
+    levels, values = correction.screening_levels, correction.level_corrections
+    print('\n  PT2 at each screening threshold (Eh); "change" is the step from the previous threshold')
+    header = ['eps2 / Eh']
+    for name in names:
+        header += [name, 'change']
+    rows = []
+    for j, eps in enumerate(levels):
+        row = [f'{eps:.3e}' + ('  (eps2)' if j == len(levels)-1 else '')]
+        for r in range(values.shape[1]):
+            row += [f'{values[j, r]:.9f}', '' if j == 0 else f'{values[j, r]-values[j-1, r]:+.2e}']
+        rows.append(row)
+    row = ['-> 0 (extrapolated)']
+    for r in range(values.shape[1]):
+        row += [f'{correction.extrapolated_corrections[r]:.9f}', f'± {correction.extrapolation_uncertainties[r]:.2e}']
+    rows.append(row)
+    table(header, rows, indent='    ')
+    windows = correction.stats.get('extrapolation', {}).get('windows', [None]*len(names))
+    for name, method, n in zip(names, correction.extrapolation_methods, windows):
+        print(f'    {name}: {_METHODS.get(method, method).format(n=n)}')
+
+
 def print_timings(timing, wall):
     rows = [('Integrals', timing['integrals'])]
     if 'natural_orbitals' in timing:
@@ -360,10 +473,14 @@ def print_timings(timing, wall):
         rows.append(('Epstein–Nesbet PT2', timing['enpt2']))
     rows += [('Other driver overhead', max(0., wall-sum(seconds for _, seconds in rows))),
              ('Total', wall)]
+    shown = [(label, seconds) for label, seconds in rows if label == 'Total' or seconds >= 1e-3*wall]
     width = max(len(label) for label, _ in rows)
-    print(f'\n{"Phase":<{width}}  {"Wall (s)":>10}  {"Share":>7}')
-    for label, seconds in rows:
-        print(f'{label:<{width}}  {seconds:10.3f}  {seconds/wall:7.1%}')
+    section('Timings')
+    print(f'  {"Phase":<{width}}  {"Wall":>10}  {"Share":>6}')
+    for label, seconds in shown:
+        print(f'  {label:<{width}}  {format_wall(seconds):>10}  {seconds/wall:6.1%}')
+    if len(shown) < len(rows):
+        print(f'  ({len(rows)-len(shown)} phases under 0.1% of the wall time not shown)')
 
 
 def main(argv=None):
@@ -388,7 +505,7 @@ def run_hci(args, parser, started):
     pilot_peak = 0
     if args.natorb == 'sci':
         print('Pilot SCI run for natural orbitals', flush=True)
-        _, vectors, op, pilot_peak = hci_pass(args, parser, ham, nelec, timing, started=started)
+        _, vectors, op, pilot_peak, _ = hci_pass(args, parser, ham, nelec, timing, started=started)
         start = perf_counter()
         density = np.zeros((ham.nbasis, ham.nbasis))
         for root in range(vectors.shape[1]):
@@ -400,65 +517,30 @@ def run_hci(args, parser, started):
         timing['natural_orbitals'] = perf_counter()-start
     if args.natorb is not None:
         print('HCI run in natural orbitals', flush=True)
-    energies, vectors, op, peak_memory = hci_pass(
+    energies, vectors, op, peak_memory, history = hci_pass(
         args, parser, ham, nelec, timing, started=None if args.natorb == 'sci' else started)
-    for root, energy in enumerate(energies):
-        print(f'root={root} energy={energy:.12f} hartree')
+    correction = None
     if args.enpt2:
         start = perf_counter()
         try:
-            if args.enpt2_deterministic is not None:
-                correction = op.native_deterministic_enpt2(energies, vectors, args.enpt2_deterministic,
-                                                           levels=args.enpt2_levels, progress=not args.quiet)
-            elif args.enpt2_checkpoint is None:
-                correction = op.native_enpt2(energies, vectors, eps_variational=args.eps,
-                    relative_error=args.enpt2_relative_error, absolute_error=args.enpt2_error,
-                    seed=args.enpt2_seed, progress=not args.quiet)
-            else:
-                checkpoint = args.enpt2_checkpoint
-                from scsf.enpt2_prefix import start_ratio
-                with op.prepare_native_enpt2(energies, vectors, eps_variational=args.eps, seed=args.enpt2_seed,
-                        checkpoint=checkpoint if checkpoint.exists() else None, progress=not args.quiet,
-                        _eps2_ratio=start_ratio(args.enpt2_relative_error, args.enpt2_error)) as session:
-                    try:
-                        correction = session.estimate(relative_error=args.enpt2_relative_error,
-                                                      absolute_error=args.enpt2_error)
-                    finally:
-                        session.save_checkpoint(checkpoint)
+            correction = op.native_enpt2(energies, vectors, args.enpt2_eps2, eps_variational=args.eps,
+                                         levels=args.enpt2_levels, progress=not args.quiet)
         except ValueError as exc:
             parser.exit(1, f'{parser.prog}: {exc}\n')
         timing['enpt2'] = perf_counter()-start
-        for root, delta in enumerate(correction.corrections):
-            print(f'root={root} enpt2={delta:.12f} corrected_energy={correction.corrected_energies[root]:.12f} '
-                  f'hartree enpt2_se={correction.standard_errors[root]:.6g} '
-                  f'precision_status={correction.precision_status}')
-        if correction.extrapolated_corrections is not None:
-            for root, (delta, error) in enumerate(zip(correction.extrapolated_corrections,
-                                                      correction.extrapolation_uncertainties)):
-                print(f'root={root} enpt2_extrapolated={delta:.12f} '
-                      f'corrected_energy={correction.variational_energies[root]+delta:.12f} hartree '
-                      f'extrapolation_uncertainty={error:.6g} method={correction.extrapolation_methods[root]}')
-        peak = correction.stats['peak_tracked_memory_bytes']
-        peak_memory = max(peak_memory, peak)
-        stats = correction.stats
-        if args.enpt2_deterministic is not None:
-            work = (f'ENPT2 deterministic only (screened, no stochastic correction), '
-                    f'eps2_deterministic={stats["eps2_deterministic"]:g}, '
-                    f'screened external CSFs visited={stats.get("deterministic_external_csfs", 0):,}, '
-                    f'leaves={stats["prefix_population"]}, ')
-        else:
-            target = (f'absolute target={args.enpt2_error:g} Eh' if args.enpt2_error is not None
-                      else f'relative target={args.enpt2_relative_error:g}')
-            work = (f'ENPT2 {target}, '
-                    f'eps2_deterministic={stats["eps2_deterministic"]:g}, '
-                    f'fine external CSFs visited={stats.get("fine_external_csfs", 0):,}, '
-                    f'cached prefixes={stats["cached_prefixes"]}/{stats["prefix_population"]}, ')
-        print(f'{work}precision_status={correction.precision_status}, tracked peak memory {peak/1024**2:.2f} MiB')
+        peak_memory = max(peak_memory, correction.stats['peak_tracked_memory_bytes'])
         if args.sci_stats:
             print(f'enpt2_stats {correction.stats}')
+    results = print_results(args, energies, history, correction, timing.get('enpt2'))
     wall = perf_counter()-started
     print_timings(timing, wall)
-    print(f'Tracked native peak memory {max(peak_memory, pilot_peak)/1024**2:.2f} MiB')
+    peak = max(peak_memory, pilot_peak)
+    print(f'\nTracked native peak memory {format_bytes(peak)}; total wall time {format_wall(wall)}')
+    if args.results_json is not None:
+        results.update(wall_seconds=wall, tracked_peak_memory_bytes=int(peak),
+                       timings={phase: float(seconds) for phase, seconds in timing.items()})
+        args.results_json.write_text(json.dumps(results, indent=1)+'\n')
+        print(f'Results written to {args.results_json}')
     if args.sci_stats:
         print('timing_seconds ' + ' '.join(f'{phase}={seconds:.6f}' for phase, seconds in timing.items()))
         print(f'driver_wall_seconds={wall:.6f}')
@@ -473,15 +555,21 @@ def hci_pass(args, parser, ham, nelec, timing, *, started=None):
     timing['initial_setup'] += perf_counter()-start
     if args.sci_stats and started is not None:
         print(f'driver_startup_seconds={perf_counter()-started:.6f} cpus={args.worker_cpus}')
-    print(f'{op.strategy}, {args.selection_unit} HCI selection, Davidson: '
-          f'N={nelec}, 2S={args.two_s}, orbitals={ham.nbasis}, full dimension={dimension}')
+    print(f'Selected CI: {nelec} electrons in {ham.nbasis} orbitals, 2S = {args.two_s}, '
+          f'{args.nroots} root{"s" if args.nroots > 1 else ""}, full CSF space {format_count(dimension)}')
     if ham.symmetry is not None:
         represented = sorted({ham.symmetry.configuration_irrep(cfg) for cfg in wfn._configs})
-        names = ','.join(ham.symmetry.names[g] for g in represented)
-        print(f'Point group {ham.symmetry.group}, seed irreps {names}')
+        names = ', '.join(ham.symmetry.names[g] for g in represented)
+        target = '' if wfn.target_irrep is None else f', target irrep {ham.symmetry.names[wfn.target_irrep]}'
+        print(f'  point group {ham.symmetry.group}{target}, seed irreps {names}')
+    unit = 'CSFs' if args.selection_unit == 'csf' else 'configurations'
+    print(f'  HCI selection of {unit} with eps = {args.eps:g}, stopping after a step that grows the space by at '
+          f'most {100*args.stop_growth_fraction:.3g}%; {op.strategy} kernel, {args.nthreads} threads', flush=True)
+    history = []
 
-    def solve_step(iteration, added=0, guess=None, *, final=False):
+    def solve_step(iteration, added=0, guess=None, *, final=False, started=None):
         nonlocal preconditioner_memory_peak
+        started = perf_counter() if started is None else started
         if progress:
             stage = 'Final Davidson solve' if final else 'Davidson solve'
             print(f'HCI step {iteration} | {stage} for {op.shape[0]:,} CSFs '
@@ -497,9 +585,12 @@ def hci_pass(args, parser, ham, nelec, timing, *, started=None):
         timing['solver_products'] += solver['product_ns']*1e-9
         timing['solver_other'] += (solver['total_ns']-solver['product_ns'])*1e-9
         timing['solver_bookkeeping'] += solver['other_ns']*1e-9
-        addition = f' added={added}' if added else ''
-        values = ' '.join(f'{energy:.12f}' for energy in energies)
-        print(f'iteration={iteration}{addition} ncsf={op.shape[0]} energies=[{values}]', flush=True)
+        history.append(dict(step=iteration, csfs=op.shape[0], added=added, energies=energies.tolist(),
+                            residuals=measurements['residuals'], seconds=perf_counter()-started))
+        addition = f' (+{added:,})' if added else ''
+        size = op.shape[0]
+        print(f'HCI step {iteration}: {size:,} CSF{"s" if size != 1 else ""}{addition}, '
+              f'E = {format_roots(energies)} Eh', flush=True)
         if args.sci_stats:
             print(f'kernel {op.product_info}')
             print(f'product {op.last_product_stats}')
@@ -510,6 +601,7 @@ def hci_pass(args, parser, ham, nelec, timing, *, started=None):
         if args.max_iterations is not None and iteration>args.max_iterations:
             raise RuntimeError('HCI did not stop within max-iterations')
         old_size = op.shape[0]
+        step_started = perf_counter()
         if progress:
             print(f'HCI step {iteration} | Selecting from {old_size:,} CSFs at eps={args.eps:g}', flush=True)
         start = perf_counter()
@@ -533,6 +625,7 @@ def hci_pass(args, parser, ham, nelec, timing, *, started=None):
                 raise RuntimeError('selection stopped before reaching nroots. Lower --eps or choose another --reference.')
             if progress:
                 print(f'HCI converged with zero additions ({selection_seconds:.3f} s)', flush=True)
+            stop = 'no CSF above eps remains to be added'
             break
         fraction = added/old_size
         final = fraction <= args.stop_growth_fraction and op.shape[0] >= args.nroots
@@ -548,11 +641,13 @@ def hci_pass(args, parser, ham, nelec, timing, *, started=None):
         timing['guess_remap'] += remap_seconds
         if args.sci_stats:
             print(f'guess remap={remap_seconds:.6f}')
-        energies, vectors = solve_step(iteration, added, guess, final=final)
+        energies, vectors = solve_step(iteration, added, guess, final=final, started=step_started)
         if final:
+            stop = (f'the last step grew the space by {fraction:.3%}, at most '
+                    f'{100*args.stop_growth_fraction:.3g}%')
             break
     peak_memory = max(op.product_info['peak_tracked_memory_bytes'], preconditioner_memory_peak)
-    return energies, vectors, op, peak_memory
+    return energies, vectors, op, peak_memory, dict(steps=history, stop=stop, dimension=dimension)
 
 
 if __name__ == '__main__':

@@ -319,6 +319,6 @@ def test_molecular_target_and_natural_orbital_driver(capsys):
     run_sci(['--xyz', 'examples/water.xyz', '--basis', 'sto-3g', '--target-irrep', 'B1',
              '--natorb', 'sci', '--eps', '.001', '--nthreads', '1', '--quiet'])
     output = capsys.readouterr().out
-    assert output.count('Point group C2v, seed irreps B1') == 2
-    root = next(line for line in output.splitlines() if line.startswith('root=0 '))
-    assert float(root.split('energy=')[1].split()[0]) == pytest.approx(-74.556340755, abs=2e-7, rel=0)
+    assert output.count('point group C2v, target irrep B1, seed irreps B1') == 2
+    row = output.split('Variational energies')[1].splitlines()[2].split()
+    assert row[0] == '0' and float(row[1]) == pytest.approx(-74.556340755, abs=2e-7, rel=0)

@@ -35,7 +35,7 @@ class PrefixEngine {
     // Deterministic pass at every level of an optional screening grid:
     // leaf-major, then root, then level (descending thresholds).
     std::vector<double> levels_,level_energies_;
-    std::vector<size_t> deterministic_csfs_,fine_csfs_;
+    std::vector<size_t> deterministic_csfs_;
     PrefixProgress *progress_;
     // These bound metadata and planning work, not occupation depth. A digit
     // string avoids integer overflow and also distinguishes leading zeros.
@@ -155,7 +155,7 @@ public:
         if(!limit || limit>maximum_leaf_limit)throw std::invalid_argument("invalid ENPT2 leaf limit");
     }
     static size_t task_capacity(size_t leaves,size_t workers) {
-        // More statistical observations do not require sixteen execution tasks
+        // More leaves do not require sixteen execution tasks
         // each. Keep the existing refinement allowance for ordinary batches,
         // then bound optional subdivision; exact overflow streaming remains.
         return std::min(16*std::max(leaves,workers),
@@ -200,7 +200,7 @@ public:
         core_->ctx_->prefix_sources=index_.get();
         if(saved.empty())frontier();
         else {
-            // Checkpoints supply the frozen population, independent of hardware.
+            // A given frontier (a test hook) replaces the planned one.
             // Prefix-free coverage is verified by recursively closing siblings.
             if(saved.size()>leaf_limit_)throw std::invalid_argument("too many saved prefix leaves");
             std::set<std::string> cover;
@@ -224,7 +224,7 @@ public:
             }
             if(cover.size()!=1 || !cover.count(""))throw std::invalid_argument("incomplete saved prefix frontier");
             if(!std::is_sorted(saved.begin(),saved.end()))throw std::invalid_argument("saved prefix leaves must be sorted");
-            // Rebuild execution costs, never the frozen statistical population.
+            // Rebuild execution costs for the given leaves.
             frontier(&saved);
         }
         stats["workspace_bytes"]=checked_add(core_->stats.at("workspace_bytes"),reservation_);
@@ -234,9 +234,7 @@ public:
         for(const auto &p:paths){shallow=std::min(shallow,p.size());deep=std::max(deep,p.size());}
         stats["minimum_prefix_depth"]=shallow;stats["maximum_prefix_depth"]=deep;
         std::vector<size_t> ids(paths.size());std::iota(ids.begin(),ids.end(),0);
-        fine_csfs_.resize(paths.size());
         deterministic_=run(ids,eps2_deterministic,&deterministic_csfs_,levels_,&level_energies_);
-        if(!eps2_deterministic)fine_csfs_=deterministic_csfs_;
     }
     std::vector<double> profile() const {
         std::vector<double> values;values.reserve(deterministic_.size());
@@ -246,29 +244,7 @@ public:
     const std::vector<size_t> &deterministic_csfs() const {return deterministic_csfs_;}
     const std::vector<double> &levels() const {return levels_;}
     const std::vector<double> &level_energies() const {return level_energies_;}
-    const std::vector<size_t> &fine_csfs() const {return fine_csfs_;}
     std::vector<Root> deterministic_roots() const {return reduce(deterministic_);}
-    std::pair<std::vector<double>,std::vector<Root>> evaluate(const std::vector<size_t> &ids) {
-        for(size_t i=0;i<ids.size();++i)if(ids[i]>=paths.size() || (i && ids[i]<=ids[i-1]))
-            throw std::invalid_argument("prefix IDs must be distinct, sorted population indices");
-        std::vector<size_t> csfs;
-        const auto values=run(ids,0.,&csfs);
-        for(size_t i=0;i<ids.size();++i)fine_csfs_[ids[i]]=csfs[i];
-        std::vector<double> energies;energies.reserve(values.size());
-        for(const auto &r:values)energies.push_back(r.energy.total());
-        return {std::move(energies),reduce(values)};
-    }
-    // Calibration-only deterministic sweeps reuse the physical context and frozen
-    // frontier. They neither change the stored baseline nor any fine energy.
-    std::pair<std::vector<double>,std::vector<Root>> deterministic_profile(double eps) {
-        if(!std::isfinite(eps) || eps<0.)throw std::invalid_argument("invalid deterministic profile cutoff");
-        if(eps && core_->ctx_->roots>1 && core_->root_weights_.empty())
-            throw std::invalid_argument("positive deterministic profiles require a screened context");
-        std::vector<size_t> ids(paths.size());std::iota(ids.begin(),ids.end(),0);
-        const auto values=run(ids,eps);std::vector<double> energies;energies.reserve(values.size());
-        for(const auto &r:values)energies.push_back(r.energy.total());
-        return {std::move(energies),reduce(values)};
-    }
 private:
     std::vector<Root> reduce(const std::vector<Root> &values) const {
         const size_t roots=core_->ctx_->roots;std::vector<Root> result(roots);
@@ -294,7 +270,7 @@ private:
         std::vector<Task> plan;
         for(size_t i=0;i<ids.size();++i)plan.push_back({paths[ids[i]],i,leaves_[ids[i]].cost,leaves_[ids[i]].records});
         const size_t target=std::max(ids.size(),4*active),capacity=task_capacity(ids.size(),active);
-        // Execution subdivision is separate from the frozen statistical leaves.
+        // Execution subdivision is separate from the leaves.
         // Every task carries its owner through all further subdivisions. Enough
         // tasks alone does not balance a heavy leaf or make its records fit.
         long double work=0.;for(const auto &task:plan)work+=task.cost;

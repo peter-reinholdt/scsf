@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 
 DEFAULT_LEVELS = 12
-DEFAULT_SPACING = 3**0.5
+DEFAULT_PER_DECADE = 4   # thresholds eps2*10**(j/4): every fourth level a decade
 _WINDOW = 5          # most trailing steps in a fit
 _MINIMUM_FIT = 4     # fewest steps for the quadratic model
 _TAIL_TERMS = 64
@@ -21,17 +21,17 @@ _TAIL_FRACTION = 0.5  # uncertainty floor relative to the applied tail
 _UNSETTLED = 3       # trailing steps whose largest magnitude bounds an unsettled tail
 
 
-def screening_grid(eps2, levels=DEFAULT_LEVELS, spacing=DEFAULT_SPACING):
-    """Descending thresholds eps2*spacing**(levels-1), ..., eps2*spacing, eps2."""
+def screening_grid(eps2, levels=DEFAULT_LEVELS, per_decade=DEFAULT_PER_DECADE):
+    """Descending thresholds eps2*10**(j/per_decade) for j = levels-1, ..., 1, 0."""
     eps2 = float(eps2)
     levels = int(levels)
     if not np.isfinite(eps2) or eps2 <= 0:
         raise ValueError('a screening grid needs a positive eps2')
     if not 2 <= levels <= 16:
         raise ValueError('a screening grid has 2 to 16 levels')
-    if not np.isfinite(spacing) or spacing <= 1:
-        raise ValueError('the screening grid spacing must exceed one')
-    grid = eps2*float(spacing)**np.arange(levels-1, -1, -1, dtype=float)
+    if int(per_decade) != per_decade or per_decade < 1:
+        raise ValueError('the screening grid needs a positive whole number of levels per decade')
+    grid = eps2*10.**(np.arange(levels-1, -1, -1)/int(per_decade))
     grid[-1] = eps2
     return grid
 

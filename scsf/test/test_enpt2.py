@@ -1,5 +1,6 @@
 """Signed and memory-bounded CSF Epstein–Nesbet corrections."""
 
+import json
 import numpy as np
 import pytest
 
@@ -256,86 +257,75 @@ def test_adaptive_prefix_plan_matches_serial_screened_correction():
 
 @pytest.mark.parametrize('natural', [False, True])
 @pytest.mark.parametrize('quiet', [False, True])
-def test_cli_enpt2_runs_only_on_the_final_basis(natural, quiet, monkeypatch, capsys):
+def test_cli_enpt2_runs_only_on_the_final_basis(natural, quiet, monkeypatch, capsys, tmp_path):
     original = scsf.csf_structured_op.native_enpt2
     seen = []
 
-    def capture(op, energies, vectors, **options):
-        result = original(op, energies, vectors, **options)
-        seen.append((op.shape[0], options, result))
+    def capture(op, energies, vectors, eps2=None, **options):
+        result = original(op, energies, vectors, eps2, **options)
+        seen.append((op.shape[0], eps2, options, result))
         return result
 
     monkeypatch.setattr(scsf.csf_structured_op, 'native_enpt2', capture)
-    csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--eps', '.05',
-                     '--enpt2', '--enpt2-relative-error', '.01', '--nthreads', '2']
-                    + (['--natorb', 'sci'] if natural else []) + (['--quiet'] if quiet else []))
+    csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--eps', '.05', '--enpt2', '--nthreads', '2']
+                    + (['--natorb', 'sci'] if natural else []) + (['--quiet'] if quiet else [])
+                    + ['--results-json', str(tmp_path/'r.json')])
     output = capsys.readouterr().out
+    saved = json.loads((tmp_path/'r.json').read_text())
     assert len(seen) == 1
-    ncsf, options, result = seen[0]
-    assert options['relative_error'] == .01
-    assert options['eps_variational'] == .05
+    ncsf, eps2, options, result = seen[0]
+    assert eps2 is None and options['eps_variational'] == .05 and options['levels'] == 12
     assert options['progress'] == (not quiet)
-    assert ('ENPT2 | Step 1: deterministic pass' in output) == (not quiet)
-    assert 'fine external CSFs visited=' in output
-    assert result.stats['eps2_deterministic'] == pytest.approx(.0005)
-    assert result.precision_status in ('complete', 'target_met')
-    assert f'ncsf={ncsf} energies=' in [line for line in output.splitlines() if line.startswith('iteration=')][-1]
-    assert f'root=0 energy={result.variational_energies[0]:.12f}' in output
-    assert f'root=0 enpt2={result.corrections[0]:.12f} corrected_energy={result.corrected_energies[0]:.12f}' in output
-    assert 'Epstein–Nesbet PT2' in output
+    assert ('ENPT2 | deterministic pass' in output) == (not quiet)
+    assert result.eps2 == pytest.approx(.0005) and not result.exact
+    assert 'couplings below eps2 = 0.0005 Eh skipped (eps2 = 0.01 x HCI eps)' in output
+    steps = [line for line in output.splitlines() if line.startswith('HCI step ') and ' | ' not in line]
+    assert f': {ncsf:,} CSF' in steps[-1]
+    assert saved['csfs'] == ncsf and saved['variational_energies'] == result.variational_energies.tolist()
+    assert saved['enpt2']['corrections'] == result.corrections.tolist() and saved['enpt2']['eps2'] == result.eps2
+    final = output.split('Final energies (Eh)')[1]
+    for value in (result.variational_energies[0], result.corrections[0], result.corrected_energies[0],
+                  result.extrapolated_energies[0], result.extrapolation_uncertainties[0]):
+        assert f'{value:.12f}' in final
 
 
 @pytest.mark.parametrize('eps2', [0., 1e-4, 5e-3])
-def test_fixed_cutoff_deterministic_enpt2_matches_screened_reference(eps2):
+def test_fixed_cutoff_enpt2_matches_screened_reference(eps2):
     ham = random_hamiltonian(8, seed=71)
     labels = list(basis(8, 8, 0))[::5]
     c = np.random.default_rng(4).normal(size=len(labels)); c /= np.linalg.norm(c)
     op = scsf.csf_structured_op(ham, basis(8, 8, 0, labels), nthreads=2)
     reference = op._reference_enpt2(-80., c, eps=eps2).corrections
-    result = op.deterministic_enpt2(-80., c, eps2)
+    result = op.enpt2(-80., c, eps2)
     np.testing.assert_allclose(result.corrections, reference, atol=1e-12)
-    np.testing.assert_array_equal(result.standard_errors, [0.])
-    assert result.precision_status == ('complete' if eps2 == 0 else 'screened')
-    assert result.deterministically_complete == (eps2 == 0)
-    assert result.estimator_design == 'deterministic-screened-prefix'
-    assert result.stats['eps2_deterministic'] == eps2 and result.stats['terminal_sample_prefixes'] == 0
+    assert result.exact == (eps2 == 0) and result.eps2 == eps2 and result.stats['eps2'] == eps2
     np.testing.assert_allclose(result.corrected_energies, -80.+reference, atol=1e-12)
-    native = op.native_deterministic_enpt2(-80., op.to_native_order(c[:, None]), eps2)
+    native = op.native_enpt2(-80., op.to_native_order(c[:, None]), eps2)
     np.testing.assert_allclose(native.corrections, reference, atol=1e-12)
-    for bad in (-1., np.inf, np.nan):
-        with pytest.raises(ValueError, match='eps2'):
-            op.deterministic_enpt2(-80., c, bad)
-    assert np.isfinite(op.matvec(c)).all()  # no live session left behind
+    assert np.isfinite(op.matvec(c)).all()  # the native context is released
 
 
-def test_cli_fixed_cutoff_deterministic_enpt2(monkeypatch, capsys):
-    original = scsf.csf_structured_op.native_deterministic_enpt2
+def test_cli_explicit_cutoff(monkeypatch, capsys):
+    original = scsf.csf_structured_op.native_enpt2
     seen = []
 
-    def capture(op, energies, vectors, eps2, **options):
-        result = original(op, energies, vectors, eps2, **options)
-        seen.append((op, energies, vectors, eps2, result))
-        return result
+    def capture(op, energies, vectors, eps2=None, **options):
+        seen.append(original(op, energies, vectors, eps2, **options))
+        return seen[-1]
 
-    monkeypatch.setattr(scsf.csf_structured_op, 'native_deterministic_enpt2', capture)
-    monkeypatch.setattr(scsf.csf_structured_op, 'native_enpt2',
-                        lambda *a, **k: pytest.fail('the stochastic estimator must not run'))
-    csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--eps', '.05',
-                     '--enpt2-deterministic', '1e-4', '--nthreads', '2', '--quiet'])
-    output = capsys.readouterr().out
-    (op, energies, vectors, eps2, result), = seen
-    assert eps2 == 1e-4 and result.precision_status == 'screened'
-    assert f'root=0 enpt2={result.corrections[0]:.12f}' in output
-    assert 'precision_status=screened' in output
-    assert 'ENPT2 deterministic only (screened, no stochastic correction), eps2_deterministic=0.0001' in output
-    assert 'screened external CSFs visited=' in output and 'cached prefixes=' not in output
+    monkeypatch.setattr(scsf.csf_structured_op, 'native_enpt2', capture)
+    for eps2, text in (('1e-4', 'couplings below eps2 = 0.0001 Eh skipped'), ('0', 'exact (no screening)')):
+        csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--eps', '.05',
+                         '--enpt2-eps2', eps2, '--nthreads', '2', '--quiet'])
+        output = capsys.readouterr().out
+        result = seen[-1]
+        assert result.eps2 == float(eps2) and text in output
+        final = output.split('Final energies (Eh)')[1]
+        assert f'{result.corrections[0]:.12f}' in final and f'{result.corrected_energies[0]:.12f}' in final
+    assert 'eps2 -> 0' not in output   # no grid for exact PT2
 
 
-@pytest.mark.parametrize('extra', [['--enpt2-relative-error', '.01'], ['--enpt2-checkpoint', 'x.npz'],
-                                   ['--enpt2-deterministic', '-1'], ['--enpt2-deterministic', 'nan']])
-def test_cli_fixed_cutoff_rejects_stochastic_controls(extra):
-    argv = ['--integrals', 'scsf/test/data/lih_sto3g.npz', '--nthreads', '2']
-    if extra[0] != '--enpt2-deterministic':
-        argv += ['--enpt2-deterministic', '1e-4']
+@pytest.mark.parametrize('extra', [['--enpt2-eps2', '-1'], ['--enpt2-eps2', 'nan'], ['--enpt2-eps2', 'inf']])
+def test_cli_rejects_invalid_cutoffs(extra):
     with pytest.raises(SystemExit):
-        csf_driver.main(argv+extra)
+        csf_driver.main(['--integrals', 'scsf/test/data/lih_sto3g.npz', '--nthreads', '2']+extra)

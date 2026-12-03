@@ -232,87 +232,53 @@ class csf_structured_op:
                          screening='block', canonical=False):
         return self._enpt2(energies, coefficients, eps, denominator_tol, screening, canonical=canonical)
 
-    def _prefix_session(self, energies, coefficients, **options):
-        from .enpt2_prefix import ENPT2Session
-        return ENPT2Session(self, energies, coefficients, **options)
+    def _prefix_pass(self, energies, coefficients, eps2, **options):
+        from .enpt2_prefix import prefix_pass
+        return prefix_pass(self, energies, coefficients, eps2, **options)
 
-    def prepare_enpt2(self, energies, coefficients, *, eps_variational=None, seed=0, checkpoint=None, progress=False,
-                      _eps2_ratio=None):
-        """Prepare cached ENPT2; integrals stay frozen until the session closes.
-
-        eps_variational supplies selection provenance for externally loaded
-        spaces; otherwise use the last HCI threshold or the checkpoint's value.
-        progress=True prints status; a callable receives progress dictionaries
-        on the calculation thread. False is silent.
-        """
-        return self._prefix_session(energies, coefficients, eps_variational=eps_variational, seed=seed,
-                                    checkpoint=checkpoint, progress=progress, _eps2_ratio=_eps2_ratio)
-
-    def prepare_native_enpt2(self, energies, coefficients, *, eps_variational=None, seed=0, checkpoint=None,
-                             progress=False, _eps2_ratio=None):
-        """Prepare cached ENPT2 with native rows and optional selection provenance."""
-        return self._prefix_session(energies, coefficients, eps_variational=eps_variational, seed=seed,
-                                    checkpoint=checkpoint, canonical=True, progress=progress, _eps2_ratio=_eps2_ratio)
-
-    def enpt2(self, energies, coefficients, *, eps_variational=None, relative_error=None, absolute_error=None,
-              seed=0, progress=False, _canonical=False):
-        """Estimate full ENPT2 with a one-sigma precision target for every root.
-
-        relative_error (default 0.002) bounds sigma/abs(PT2); absolute_error
-        bounds sigma in hartree. Give at most one; zero requests an exact census.
-        Leaves are sampled sequentially until 1.5*sigma meets the target for
-        every root; precision_status is target_met, or complete when every leaf
-        is exact. Pass total variational energies including ecore and
-        normalized vectors. The deterministic cutoff is start_ratio(target) *
-        eps_variational; omit eps_variational only when the operator retains
-        the threshold from HCI selection, or when requesting exact PT2. Exact
-        requests bypass the screened baseline. progress=True prints stage
-        updates and native work counters; a callable receives progress
-        dictionaries without changing the sample.
-        """
-        from .enpt2_prefix import _target, start_ratio
-        mode, target = _target(relative_error, absolute_error)
-        with self._prefix_session(energies, coefficients, seed=seed, canonical=_canonical,
-                                  _eps2_deterministic=0. if target == 0 else None,
-                                  _eps2_ratio=start_ratio(relative_error, absolute_error),
-                                  eps_variational=eps_variational, progress=progress) as session:
-            return session.estimate(**{mode+'_error': target})
-
-    def native_enpt2(self, energies, coefficients, *, eps_variational=None, relative_error=None,
-                     absolute_error=None, seed=0, progress=False):
-        """Estimate ENPT2 with coefficient rows in native block order."""
-        return self.enpt2(energies, coefficients, eps_variational=eps_variational, relative_error=relative_error,
-                          absolute_error=absolute_error, seed=seed, progress=progress, _canonical=True)
-
-    def deterministic_enpt2(self, energies, coefficients, eps2, *, levels=None, progress=False, _canonical=False):
-        """Screened ENPT2 from one deterministic pass at a fixed cutoff, without sampling.
+    def enpt2(self, energies, coefficients, eps2=None, *, eps_variational=None, levels=None, progress=False,
+              _canonical=False):
+        """Epstein–Nesbet PT2 from one screened deterministic pass, extrapolated to eps2 -> 0.
 
         Couplings whose bound |H_ai c_i| falls below eps2 (hartree) are dropped
-        for whole occupation pairs, as in the deterministic part of enpt2(). A
-        positive eps2 therefore gives a biased correction with zero reported
-        standard error and precision_status 'screened'; eps2=0 is exact PT2.
-
-        The same pass also accumulates E2 on a geometric grid of `levels`
-        thresholds eps2*sqrt(3)**j (default 12; 1 disables it) and extrapolates
-        to eps2 -> 0: see extrapolated_corrections and the empirical
-        extrapolation_uncertainties of the result.
+        for whole occupation pairs, so a positive eps2 biases PT2 (toward zero
+        for a ground state); eps2=0 is exact. The default eps2 is 0.01 times
+        eps_variational, which defaults to the threshold of the last HCI
+        selection on this operator. The same pass sums PT2 at `levels`
+        thresholds eps2*10**(j/4) (default 12; 1 disables the grid) and
+        extrapolates them to eps2 -> 0 (extrapolated_corrections, with an
+        empirical extrapolation_uncertainties that is an estimate, not a bound).
+        Pass total variational energies including ecore and normalized
+        vectors. progress=True prints status; a callable receives progress
+        dictionaries on the calculation thread.
         """
         from .enpt2_extrapolation import DEFAULT_LEVELS, screening_grid
+        from .enpt2_prefix import EPS2_RATIO, screened_enpt2
+        if eps_variational is None:
+            eps_variational = getattr(self, '_variational_eps', None)
+        if eps_variational is not None:
+            eps_variational = float(eps_variational)
+            if not 0 <= eps_variational < np.inf:
+                raise ValueError('eps_variational must be finite and nonnegative')
+        if eps2 is None:
+            if eps_variational is None:
+                raise ValueError('give eps2, or eps_variational when the operator has no HCI threshold')
+            eps2 = EPS2_RATIO*eps_variational
         eps2 = float(eps2)
-        if not np.isfinite(eps2) or eps2 < 0:
+        if not 0 <= eps2 < np.inf:
             raise ValueError('eps2 must be finite and nonnegative')
-        levels = DEFAULT_LEVELS if levels is None else int(levels)
+        levels = DEFAULT_LEVELS if levels is None else _integer(levels, 'levels')
         if levels < 1:
             raise ValueError('levels must be positive')
         grid = screening_grid(eps2, levels) if eps2 > 0 and levels > 1 else None
-        with self._prefix_session(energies, coefficients, canonical=_canonical,
-                                  _eps2_deterministic=eps2, progress=progress, _levels=grid) as session:
-            return session.screened_result()
+        return screened_enpt2(self, energies, coefficients, eps2, levels=grid, eps_variational=eps_variational,
+                              canonical=_canonical, progress=progress)
 
-    def native_deterministic_enpt2(self, energies, coefficients, eps2, *, levels=None, progress=False):
-        """Fixed-cutoff screened ENPT2 with coefficient rows in native block order."""
-        return self.deterministic_enpt2(energies, coefficients, eps2, levels=levels, progress=progress,
-                                        _canonical=True)
+    def native_enpt2(self, energies, coefficients, eps2=None, *, eps_variational=None, levels=None,
+                     progress=False):
+        """enpt2() with coefficient rows in native block order."""
+        return self.enpt2(energies, coefficients, eps2, eps_variational=eps_variational, levels=levels,
+                          progress=progress, _canonical=True)
 
     def select_hci(self, weights, eps, *, selection_unit='csf', stop_growth_fraction=0.):
         """Grow with strict HCI using absolute native-row weights.

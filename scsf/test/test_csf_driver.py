@@ -1,4 +1,5 @@
 """CLI integration for the native kernels and molecular integral input."""
+import json
 import numpy as np
 import pytest
 import scsf
@@ -9,6 +10,12 @@ from scsf.integrals import rotate_hamiltonian
 
 
 LIH = 'scsf/test/data/lih_sto3g.npz'
+
+
+def run_json(argv, tmp_path):
+    path = tmp_path/'results.json'
+    csf_driver.main(argv+['--results-json', str(path)])
+    return json.loads(path.read_text())
 
 
 @pytest.mark.parametrize('ncore',[0,1])
@@ -38,18 +45,20 @@ def test_diffuse_xyz_integrals_have_exact_real_symmetry(ncore,monkeypatch):
 
 
 @pytest.mark.parametrize('kernel', scsf.csf_structured_op.kernels)
-def test_driver_selected(kernel, capsys):
-    csf_driver.main(['--integrals', LIH, '--kernel', kernel, '--nthreads', '2', '--nroots', '2'])
+def test_driver_selected(kernel, capsys, tmp_path):
+    results = run_json(['--integrals', LIH, '--kernel', kernel, '--nthreads', '2', '--nroots', '2'], tmp_path)
     output = capsys.readouterr().out
-    ground = next(line for line in output.splitlines() if line.startswith('root=0 '))
-    assert float(ground.split('energy=')[1].split()[0]) == pytest.approx(-7.882324378883, abs=1e-11)
-    assert f'{kernel}, csf HCI' in output and 'root=1 energy=' in output
-    assert 'iteration=1 added=' in output
+    assert results['variational_energies'][0] == pytest.approx(-7.882324378883, abs=1e-11)
+    assert len(results['variational_energies']) == 2 and results['csfs'] == results['hci_steps'][-1]['csfs']
+    assert f'{kernel} kernel' in output and 'HCI selection of CSFs' in output
+    assert 'HCI step 1: ' in output and 'HCI convergence' in output
+    assert f'{results["variational_energies"][1]:.12f}' in output.split('Variational energies')[1]
+    assert 'Excitation energies' not in output  # only with PT2
 
 
 def test_default_nminus2_with_global_memory_limit(capsys):
     csf_driver.main(['--integrals', LIH, '--nthreads', '1', '--max-mem', '1MiB'])
-    assert 'nminus2, csf HCI' in capsys.readouterr().out
+    assert 'nminus2 kernel' in capsys.readouterr().out
 
 
 def test_insufficient_global_cap_reports_setup_error(capsys):
@@ -61,7 +70,7 @@ def test_insufficient_global_cap_reports_setup_error(capsys):
 def test_configuration_hci_driver(capsys):
     csf_driver.main(['--integrals', LIH, '--kernel', 'cih', '--selection-unit', 'configuration', '--sci-stats'])
     output = capsys.readouterr().out
-    assert 'cih, configuration HCI' in output and 'ncsf=41' in output
+    assert 'cih kernel' in output and 'HCI selection of configurations' in output and ' 41 CSFs' in output
     assert "selection {'added': 0" in output
 
 
@@ -81,13 +90,15 @@ def test_driver_solves_cutoff_batch_and_stops_selection(tmp_path, capsys):
     assert 'max Ritz residual=' in output
     assert 'Hamiltonian products inside Davidson' in output
     assert output.count('Selecting from') == 1
-    assert 'iteration=1 added=1 ncsf=2' in output
+    assert 'HCI step 1: 2 CSFs (+1)' in output
     energy = np.linalg.eigvalsh(one[:2, :2])[0]
-    assert f'root=0 energy={energy:.12f}' in output
+    assert f'{energy:.12f}' in output.split('Variational energies')[1]
+    assert 'stopped because the last step grew the space by 100.000%, at most 100%' in output
 
     csf_driver.main(args + ['--stop-growth-fraction', '0', '--quiet'])
     strict = capsys.readouterr().out
-    assert 'iteration=2 added=1 ncsf=3' in strict
+    assert 'HCI step 2: 3 CSFs (+1)' in strict
+    assert 'stopped because no CSF above eps remains' in strict
     assert 'Davidson iter' not in strict
 
 
@@ -201,16 +212,15 @@ def test_reference_longer_than_active_space_is_rejected(capsys):
     assert 'invalid --reference' in capsys.readouterr().err
 
 
-def test_compact_snapshot_and_exact_leading_block(tmp_path, capsys):
+def test_compact_snapshot_and_exact_leading_block(tmp_path):
     with np.load(LIH) as data:
         ham = scsf.Hamiltonian(float(data['ecore']), data['one'], data['two'])
         compact = scsf.PackedHamiltonian.from_dense(ham)
         snapshot = tmp_path / 'packed.npz'
         np.savez(snapshot, ecore=ham.ecore, one=ham.one_mo, packed_eri=compact.packed_eri,
                  nelec=int(data['nelec']))
-    csf_driver.main(['--integrals', str(snapshot), '--kernel', 'nminus2', '--davidson-block-size', '4'])
-    ground = next(line for line in capsys.readouterr().out.splitlines() if line.startswith('root=0 '))
-    assert float(ground.split('energy=')[1].split()[0]) == pytest.approx(-7.882324378883, abs=1e-11)
+    results = run_json(['--integrals', str(snapshot), '--kernel', 'nminus2', '--davidson-block-size', '4'], tmp_path)
+    assert results['variational_energies'][0] == pytest.approx(-7.882324378883, abs=1e-11)
 
 
 def test_sci_natural_orbitals_rotate_the_final_reference(tmp_path, capsys):
@@ -221,11 +231,11 @@ def test_sci_natural_orbitals_rotate_the_final_reference(tmp_path, capsys):
                      '--nthreads', '1', '--quiet'])
     pilot, final = capsys.readouterr().out.split('HCI run in natural orbitals')
     energy = np.linalg.eigvalsh(one)[0]
-    assert 'iteration=1 added=1 ncsf=2' in pilot
+    assert 'HCI step 1: 2 CSFs (+1)' in pilot
     occupations = pilot.split('SCI natural occupations=[')[1].split(']')[0]
     np.testing.assert_allclose(np.fromstring(occupations, sep=' '), [1., 0.], atol=1e-8)
-    assert f'iteration=0 ncsf=1 energies=[{energy:.12f}]' in final
-    assert f'root=0 energy={energy:.12f}' in final
+    assert f'HCI step 0: 1 CSF, E = {energy:.12f} Eh' in final
+    assert f'{energy:.12f}' in final.split('Variational energies')[1]
 
 
 def test_natural_orbital_rotation_preserves_packed_eris():
@@ -252,10 +262,10 @@ def test_natural_orbital_rotation_preserves_packed_eris():
 
 
 @pytest.mark.parametrize('method', ['mp2', 'ccsd'])
-def test_molecular_natural_orbitals_honor_frozen_core(method, capsys):
+def test_molecular_natural_orbitals_honor_frozen_core(method, capsys, tmp_path):
     pytest.importorskip('pyscf')
-    csf_driver.main(['--xyz', 'examples/water.xyz', '--basis', 'sto-3g', '--ncore', '1',
-                     '--natorb', method, '--nthreads', '1', '--eps', '0', '--davidson-tol', '1e-10', '--quiet'])
+    results = run_json(['--xyz', 'examples/water.xyz', '--basis', 'sto-3g', '--ncore', '1', '--natorb', method,
+                        '--nthreads', '1', '--eps', '0', '--davidson-tol', '1e-10', '--quiet'], tmp_path)
     output = capsys.readouterr().out
     occupations = next(line.split('[')[1].rstrip(']') for line in output.splitlines()
                        if line.startswith(f'{method.upper()} natural occupations='))
@@ -264,8 +274,7 @@ def test_molecular_natural_orbitals_honor_frozen_core(method, capsys):
     assert values == sorted(values, reverse=True)
     assert sum(values) == pytest.approx(8., abs=1e-7, rel=0)
     assert 0. < values[-1] < .1
-    ground = next(line for line in output.splitlines() if line.startswith('root=0 '))
-    assert float(ground.split('energy=')[1].split()[0]) == pytest.approx(-75.012870400157, abs=1e-10, rel=0)
+    assert results['variational_energies'][0] == pytest.approx(-75.012870400157, abs=1e-10, rel=0)
 
 
 @pytest.mark.parametrize('method', ['mp2', 'ccsd'])
