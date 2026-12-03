@@ -1339,7 +1339,7 @@ inline ENPT2 enpt2(const Primary &primary,Workers &workers,const double *one,con
     const size_t k=primary.k,groups=primary.groups.size(),limbs=k ? (k-1)/64 : 0;
     const size_t session_budget=budget;
     const size_t source_reservation=prepare ? PrefixContext::reservation(groups,roots,workers.count()) : 0;
-    if(prepare)budget=memory_left(budget,source_reservation,"ENPT2 prefix session state");
+    if(prepare)budget=memory_left(budget,source_reservation,"ENPT2 prefix pass state");
     const auto &basis=*primary.native;
     const size_t open=basis.maximum_open()+1;
     const size_t matrix_bytes=bytes_for(k,bytes_for(k,sizeof(double)));

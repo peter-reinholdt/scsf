@@ -32,7 +32,7 @@ public:
          sites_(std::move(sites)),diagonal_factors_(std::move(diagonal_factors)),bank_(std::move(bank)),
          active_(active),depth_(depth),tasks_(tasks),budget_(budget),slots_(slots),
          sources_(0) {
-        memory_left(budget,workspace,"ENPT2 prefix session workspace");
+        memory_left(budget,workspace,"ENPT2 prefix pass workspace");
         ctx_=std::make_unique<Context>(Context{primary_,ctx.one,ctx.eri,coefficients_.data(),energies_.data(),
             ctx.roots,0.,ctx.tolerance,ctx.diagonal_guard,{nullptr},weights_,root_weights_,tables_,occupation_terms_,
             spin_,sites_,diagonal_factors_,bank_.get(),nullptr,ctx.maximum_block_open,ctx.maximum_factor_input,true,

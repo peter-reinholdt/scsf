@@ -31,11 +31,11 @@ class PrefixEngine {
     std::vector<double> expansion_;
     size_t budget_,reservation_,leaf_limit_;
     std::vector<Leaf> leaves_;
-    std::vector<Root> deterministic_;
-    // Deterministic pass at every level of an optional screening grid:
+    std::vector<Root> leaf_roots_;
+    // E2 at every level of an optional screening grid:
     // leaf-major, then root, then level (descending thresholds).
     std::vector<double> levels_,level_energies_;
-    std::vector<size_t> deterministic_csfs_;
+    std::vector<size_t> leaf_csfs_;
     PrefixProgress *progress_;
     // These bound metadata and planning work, not occupation depth. A digit
     // string avoids integer overflow and also distinguishes leading zeros.
@@ -155,11 +155,11 @@ public:
         if(!limit || limit>maximum_leaf_limit)throw std::invalid_argument("invalid ENPT2 leaf limit");
     }
     static size_t task_capacity(size_t leaves,size_t workers) {
-        // More leaves do not require sixteen execution tasks
-        // each. Keep the existing refinement allowance for ordinary batches,
-        // then bound optional subdivision; exact overflow streaming remains.
-        return std::min(16*std::max(leaves,workers),
-                        std::max(leaves,16*std::max(default_leaf_limit,workers)));
+        // Subdivision balances heavy leaves, but past ~128 tasks per worker it
+        // only adds per-task overhead (benzene and ozone/aug-cc-pVTZ, 64
+        // workers, 2026-12-03: 4096-16384 tasks equal, 32768 ~10% and 131072
+        // up to 50% slower). Exact overflow streaming remains inside a task.
+        return std::max(leaves,std::min(16*std::max(leaves,workers),128*workers));
     }
     static size_t reservation(const Primary &primary,size_t roots,size_t workers,size_t leaf_limit=default_leaf_limit) {
         validate_leaf_limit(leaf_limit);
@@ -188,12 +188,12 @@ public:
             valid=valid && std::isfinite(levels[j]) && (!j || levels[j]<levels[j-1]);
         if(!valid)throw std::invalid_argument("ENPT2 screening levels must be 2-16 decreasing thresholds ending at eps2");
     }
-    PrefixEngine(std::shared_ptr<PrefixContext> core,HCITransferBounds *bounds,double eps2_deterministic,
+    PrefixEngine(std::shared_ptr<PrefixContext> core,HCITransferBounds *bounds,double eps2,
                  size_t budget,size_t reserved,PrefixProgress *progress,const std::vector<std::string> &saved={},
                  size_t leaf_limit=default_leaf_limit,const std::vector<double> &levels={})
         :core_(std::move(core)),bounds_(bounds),budget_(budget),reservation_(reserved),leaf_limit_(leaf_limit),
          levels_(levels),progress_(progress),stats(core_->stats) {
-        validate_levels(levels_,eps2_deterministic);
+        validate_levels(levels_,eps2);
         memory_left(budget_,checked_add(core_->stats.at("workspace_bytes"),reservation_),"ENPT2 prefix context");
         index_=std::make_unique<PrefixSources>(std::min(core_->primary_.k,8),core_->primary_,
             core_->weights_,core_->sites_,core_->sources_);
@@ -234,17 +234,17 @@ public:
         for(const auto &p:paths){shallow=std::min(shallow,p.size());deep=std::max(deep,p.size());}
         stats["minimum_prefix_depth"]=shallow;stats["maximum_prefix_depth"]=deep;
         std::vector<size_t> ids(paths.size());std::iota(ids.begin(),ids.end(),0);
-        deterministic_=run(ids,eps2_deterministic,&deterministic_csfs_,levels_,&level_energies_);
+        leaf_roots_=run(ids,eps2,&leaf_csfs_,levels_,&level_energies_);
     }
-    std::vector<double> profile() const {
-        std::vector<double> values;values.reserve(deterministic_.size());
-        for(const auto &r:deterministic_)values.push_back(r.energy.total());
+    std::vector<double> leaf_energies() const {
+        std::vector<double> values;values.reserve(leaf_roots_.size());
+        for(const auto &r:leaf_roots_)values.push_back(r.energy.total());
         return values;
     }
-    const std::vector<size_t> &deterministic_csfs() const {return deterministic_csfs_;}
+    const std::vector<size_t> &leaf_csfs() const {return leaf_csfs_;}
     const std::vector<double> &levels() const {return levels_;}
     const std::vector<double> &level_energies() const {return level_energies_;}
-    std::vector<Root> deterministic_roots() const {return reduce(deterministic_);}
+    std::vector<Root> roots() const {return reduce(leaf_roots_);}
 private:
     std::vector<Root> reduce(const std::vector<Root> &values) const {
         const size_t roots=core_->ctx_->roots;std::vector<Root> result(roots);

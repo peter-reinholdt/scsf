@@ -15,9 +15,10 @@ from .enpt2_progress import ProgressPrinter
 from .enpt2_extrapolation import extrapolate
 
 EPS2_RATIO = 0.01   # default eps2 as a fraction of the HCI selection threshold
-# Calibrated 2026-12-01 with count-then-split: 8192 leaves beat 2048 on benzene
-# and ozone/aug-cc-pVTZ; 32768 had per-leaf overheads the cost model misses.
-_LEAF_LIMIT = 8192
+# Leaves partition the external space for accounting; parallel balance comes
+# from execution tasks split below them. 1024-32768 leaves timed alike on
+# benzene and ozone/aug-cc-pVTZ (2026-12-03); 2048 keeps planning cheap.
+_LEAF_LIMIT = 2048
 
 
 @dataclass(frozen=True)
@@ -112,12 +113,12 @@ def prefix_pass(op, energies, coefficients, eps2, *, canonical=False, levels=Non
         try:
             notify('preparing')
             try:
-                codes, leaf_corrections, summary = native.prepare_prefix_enpt2(
+                codes, leaf_corrections, summary = native.prefix_enpt2(
                     energies, coefficients, op.ecore, denominator_tol, eps2, [] if _paths is None else _paths,
                     leaf_limit, [] if levels is None else [float(x) for x in levels])
                 corrections, minimum, positive, contributing, stats = summary
                 grid, level_energies = native.prefix_enpt2_levels()
-                csfs = np.asarray(native.prefix_enpt2_csfs(), dtype=np.int64)
+                csfs = np.asarray(native.prefix_enpt2_leaf_csfs(), dtype=np.int64)
             finally:
                 # Also after an interrupt that arrives once preparation committed.
                 native.close_prefix_enpt2()

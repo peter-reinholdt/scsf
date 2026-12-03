@@ -20,7 +20,7 @@ def test_public_exact_endpoint_and_removed_controls():
     np.testing.assert_allclose(result.corrections, exact(b, d), atol=1e-12)
     np.testing.assert_allclose(result.corrected_energies, e+result.corrections, rtol=0, atol=1e-14)
     for name in ('prepare_enpt2', 'prepare_native_enpt2', 'deterministic_enpt2', 'native_deterministic_enpt2',
-                 'semistochastic_enpt2', 'prepare_prefix_enpt2'):
+                 'semistochastic_enpt2', 'prefix_enpt2'):
         assert not hasattr(op, name)
     assert not hasattr(scsf, 'ENPT2Session')
     for options in (dict(relative_error=.01), dict(absolute_error=1e-4), dict(seed=1), dict(checkpoint='x')):
@@ -55,8 +55,8 @@ def test_sparse_frontier_is_prefix_free_and_hardware_independent():
         op = scsf.csf_structured_op(ham, basis(7, 6, 0, labels), nthreads=threads)
         result = op.enpt2(-80., c, 0.)
         paths = result.prefix_paths
-        assert 1 < len(paths) <= 8192
-        assert result.stats['frontier_leaf_limit'] == 8192
+        assert 1 < len(paths) <= 2048
+        assert result.stats['frontier_leaf_limit'] == 2048
         assert len(set(map(len, paths))) > 1
         assert all(not b.startswith(a) for i, a in enumerate(paths) for b in paths[i+1:])
         assert result.stats['census_transfer_visits'] <= 32768
@@ -134,15 +134,15 @@ def test_cli_rejects_retired_controls(flag):
 def test_interrupt_after_native_preparation_releases_its_context(monkeypatch):
     op, e, c, b, d = case()
     cls = type(op._state[1])
-    original = cls.prepare_prefix_enpt2
+    original = cls.prefix_enpt2
     def interrupt(native, *args):
         original(native, *args)
         raise KeyboardInterrupt
-    monkeypatch.setattr(cls, 'prepare_prefix_enpt2', interrupt)
+    monkeypatch.setattr(cls, 'prefix_enpt2', interrupt)
     with pytest.raises(KeyboardInterrupt):
         op.enpt2(e, c, 0.)
     assert np.isfinite(op.matvec(c[:, 0])).all()
-    monkeypatch.setattr(cls, 'prepare_prefix_enpt2', original)
+    monkeypatch.setattr(cls, 'prefix_enpt2', original)
     np.testing.assert_allclose(op.enpt2(e, c, 0.).corrections, exact(b, d), atol=1e-12)
 
 

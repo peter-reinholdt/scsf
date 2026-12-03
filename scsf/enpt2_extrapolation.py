@@ -98,9 +98,9 @@ def extrapolate(thresholds, energies):
     """Extrapolate E2(eps) per root to eps -> 0.
 
     thresholds: descending screening grid; energies: (levels, roots) or (levels,).
-    The uncertainty is an empirical estimate, not a bound: the larger of half
-    the applied tail and the change of the estimate over the last two added
-    levels (the last step if no earlier estimate used the model). Without a
+    The uncertainty is an empirical estimate, not a bound: the largest of half
+    the applied tail, the last step and the change of the estimate over the
+    last two added levels. Without a
     usable log-normal window the estimate is the finest level and the uncertainty is the larger of the geometric tail (if any) and
     the largest of the last three steps: the tail has not settled, e.g. just
     after a sign change of the steps.
@@ -122,8 +122,9 @@ def extrapolate(thresholds, energies):
         if method == 'lognormal':
             changes = [abs(value-earlier[0]) for drop in (1, 2) if len(e)-drop >= _MINIMUM_FIT+1
                        for earlier in [_estimate(x[:-drop], e[:-drop])] if earlier[3] == 'lognormal']
-            # Without an earlier log-normal estimate to compare, the last step.
-            uncertainty = max([_TAIL_FRACTION*abs(lognormal)]+(changes or [last]))
+            # Never below the last step: a tail can still turn over (e.g. once
+            # cross terms in the squared numerators take over) after the fit window.
+            uncertainty = max([_TAIL_FRACTION*abs(lognormal), last]+changes)
         else:
             recent = float(np.max(np.abs(np.diff(e)[-_UNSETTLED:])))
             uncertainty = max(recent, abs(geometric) if geometric is not None else 0.)
