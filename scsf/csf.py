@@ -237,6 +237,32 @@ class csf_wfn:
 
         yield from configurations(0, self.nelec, (), self.two_s, self.target_irrep or 0)
 
+    def add_single_excitations(self, occupations):
+        """Append all couplings of an occupation and its single excitations.
+
+        Moving one electron from an occupied orbital i to a different orbital a
+        with room for it gives the singly excited occupations. Occupations
+        outside the target irrep are skipped. Returns the number of CSFs added.
+        """
+        reference = self._occupations(occupations)
+        old = len(self)
+        excited = [reference]
+        for i, ni in enumerate(reference):
+            if not ni:
+                continue
+            for a, na in enumerate(reference):
+                if a == i or na == 2:
+                    continue
+                occ = list(reference)
+                occ[i] -= 1
+                occ[a] += 1
+                excited.append(tuple(occ))
+        for occ in dict.fromkeys(excited):
+            if self.target_irrep is None or self.symmetry.configuration_irrep(occ) == self.target_irrep:
+                for label in _paths(occ, self.two_s):
+                    self.add_csf(label)
+        return len(self) - old
+
     def add_all_csfs(self):
         """Enumerate all CSFs in the spin and optional point-group sector."""
         old = len(self)

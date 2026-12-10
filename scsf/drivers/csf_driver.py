@@ -133,6 +133,9 @@ def build_parser():
                        help='disable orbital symmetry for XYZ input')
     space.add_argument('--target-irrep', help='restrict the CI to this irrep (name or numeric code)')
     space.add_argument('--reference', help='initial CSF path, right-padded with zeros (e.g. 2222 or 22ud)')
+    space.add_argument('--start-guess', choices=('reference', 'cis'), default='reference',
+                       help='initial HCI space: the reference CSF only (default), or the reference '
+                            'configuration and all its singly excited configurations (cis)')
     space.add_argument('--natorb', nargs='?', const='sci', type=str.lower, choices=('sci', 'mp2', 'ccsd'),
                        help='use natural orbitals from a pilot SCI run (sci) or XYZ with PySCF (mp2, ccsd); '
                             'bare --natorb selects sci')
@@ -212,6 +215,8 @@ def initial_space(args, parser, ham, nelec):
             wfn.add_configuration(_configuration(label))
         else:
             wfn.add_csf(reference)
+        if args.start_guess == 'cis':
+            wfn.add_single_excitations(_configuration(wfn[0]))
         if wfn.target_irrep is not None and len(wfn) < args.nroots:
             wfn._fill_sector_seed(args.nroots, complete=args.selection_unit == 'configuration')
     except ValueError as exc:

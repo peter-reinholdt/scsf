@@ -59,6 +59,11 @@ that grows the space by at most `--stop-growth-fraction` (default 1%), once the
 enlarged space is solved; `--stop-growth-fraction 0` continues until no CSF is
 added.
 
+`--start-guess cis` seeds the first space with every coupling of the
+reference configuration and its singly excited configurations (restricted to
+the target irrep, if any). The first Davidson solve is then a spin-adapted
+CIS, which gives better starting vectors for excited roots.
+
 `--two-s` sets twice the total spin and `--ncore` freezes core orbitals (XYZ
 input). The Davidson solver takes `--davidson-tol`, an exact leading-block
 preconditioner (`--davidson-block-size`) and Jacobi–Davidson corrections

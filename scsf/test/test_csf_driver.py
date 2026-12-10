@@ -206,6 +206,23 @@ def test_reference_is_padded_before_initial_space_selection(unit, expected):
     assert set(wfn) == expected
 
 
+def test_cis_start_guess_seeds_reference_and_single_excitations():
+    parser = csf_driver.build_parser()
+    args = parser.parse_args(['--integrals', LIH, '--start-guess', 'cis'])
+    ham, nelec = csf_driver.integrals(args, parser)
+    wfn, _ = csf_driver.initial_space(args, parser, ham, nelec)
+    # Closed-shell 220000: the reference plus 2 occupied x 4 virtual singlets.
+    assert wfn[0] == '220000' and len(wfn) == 9
+    assert all(sum(abs(a-b) for a, b in zip(_configuration(label), (2, 2, 0, 0, 0, 0))) <= 2 for label in wfn)
+
+
+def test_cis_start_guess_reaches_the_same_hci_energy(tmp_path):
+    energies = [run_json(['--integrals', LIH, '--eps', '0', '--nroots', '2', '--quiet',
+                          '--start-guess', guess], tmp_path)['variational_energies']
+                for guess in ('reference', 'cis')]
+    assert np.allclose(energies[0], energies[1], atol=1e-8)
+
+
 def test_reference_longer_than_active_space_is_rejected(capsys):
     with pytest.raises(SystemExit, match='2'):
         csf_driver.main(['--integrals', LIH, '--reference', '2200000'])
