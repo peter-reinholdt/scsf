@@ -555,7 +555,11 @@ class Scratch {
     std::uint32_t touched_levels_=0,pair_levels_=1;
     std::array<unsigned char,max_screen_levels> touched_{};
     size_t touched_count_=0,finest_level_=0;
-    std::array<double,8*max_screen_levels> level_tile_{};
+    std::vector<double> level_tile_;  // root-major, max_screen_levels each
+    // Per-root tile accumulators, sized by the root count.
+    struct Tile {double sum=0.,minimum=std::numeric_limits<double>::infinity();size_t positive=0,contributing=0;};
+    std::vector<Tile> local_tile_;
+    std::vector<double> finest_tile_;
     // Tile terms at a touched level m < finest for root r.
     void level_term(size_t row,size_t r,double d) {
         const size_t stride=tile_*ctx_.roots;
@@ -988,9 +992,8 @@ class Scratch {
         const size_t root_count=ctx_.roots;
         const double guard=ctx_.diagonal_guard;
         const double *t=amplitudes_.data()+finest_level_*tile_*root_count;
-        struct Tile {double sum=0.,minimum=std::numeric_limits<double>::infinity();size_t positive=0,contributing=0;};
-        std::array<Tile,8> local{};
-        if(root_count>local.size())return false;
+        auto &local=local_tile_;
+        std::fill(local.begin(),local.end(),Tile{});
         bool safe=true;
         size_t diagonals=0;
         for(size_t row=0;row<rows;++row) {
@@ -1041,8 +1044,8 @@ class Scratch {
         const size_t root_count=Single ? 1 : ctx_.roots;
         const double energy=Single ? ctx_.energies[0] : 0.;
         const double *finest=amplitudes_.data()+finest_level_*tile_*ctx_.roots;
-        std::array<double,8*max_screen_levels> finest_tile{};
-        if(level_out_ && ctx_.roots>8)throw std::invalid_argument("ENPT2 screening levels support at most eight roots");
+        auto &finest_tile=finest_tile_;
+        if(level_out_)std::fill(finest_tile.begin(),finest_tile.end(),0.);
         for(size_t row=0;row<rows;++row) {
             const auto *t=finest+row*root_count;
             if constexpr(Single) {if(t[0]==0.)continue;}
@@ -1096,7 +1099,7 @@ class Scratch {
             const double *previous=amplitudes_.data()+touched_[i-1]*stride;
             for(size_t n=0;n<rows*ctx_.roots;++n)next[n]+=previous[n];
         }
-        if(level_out_)std::fill_n(level_tile_.begin(),std::min<size_t>(ctx_.roots,8)*max_screen_levels,0.);
+        if(level_out_)std::fill(level_tile_.begin(),level_tile_.end(),0.);
         if(ctx_.roots==1)sum_impl<true>(rows,spin,roots,stats);
         else sum_impl<false>(rows,spin,roots,stats);
     }
@@ -1155,7 +1158,8 @@ public:
          packed_moves_(ctx.primary.k<=Transfer::packed_orbitals),
          target_(ctx.primary.k),fixed_(ctx.primary.k),target_ranks_(tile),diagonals_(tile),paths_(tile),source_paths_(cached_paths),
          amplitudes_(max_screen_levels*tile*ctx.roots),gathered_(block_rows*ctx.roots),intermediate_(block_rows*ctx.roots),
-         root_active_(ctx.root_weights.empty() ? 0 : ctx.roots),level_offset_(ctx.roots,0) {
+         root_active_(ctx.root_weights.empty() ? 0 : ctx.roots),level_offset_(ctx.roots,0),
+         level_tile_(max_screen_levels*ctx.roots),local_tile_(ctx.roots),finest_tile_(ctx.roots) {
         key_.high.resize(limbs);
         candidate_.high.resize(limbs);
         comparison_.high.resize(limbs);

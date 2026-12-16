@@ -133,3 +133,20 @@ def test_cli_prints_extrapolated_corrections(capsys, tmp_path):
     for bad in ('0', '17'):
         with pytest.raises(SystemExit):
             csf_driver.main(argv+['--enpt2-levels', bad])
+
+
+@pytest.mark.parametrize('threads', [1, 3])
+def test_level_sums_with_more_than_eight_roots(threads):
+    ham = random_hamiltonian(8, seed=71)
+    labels = list(basis(8, 8, 0))[::5]
+    roots = 11
+    c = np.linalg.qr(np.random.default_rng(9).normal(size=(len(labels), roots)))[0]
+    e = -80. - .1*np.arange(roots)
+    op = scsf.csf_structured_op(ham, basis(8, 8, 0, labels), nthreads=threads)
+    grid = [.3, .1, .03, .01]
+    run = op._prefix_pass(e, c, grid[-1], levels=grid)
+    levels = run.level_energies.sum(axis=0).T
+    assert levels.shape == (len(grid), roots)
+    np.testing.assert_allclose(levels[-1], run.corrections, rtol=0, atol=1e-14)
+    for value, eps2 in zip(levels, grid):
+        np.testing.assert_allclose(value, op._reference_enpt2(e, c, eps=eps2).corrections, rtol=0, atol=1e-12)
